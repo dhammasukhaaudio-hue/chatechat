@@ -1,0 +1,8 @@
+{
+  "versionCode": 2,
+  "versionName": "1.1.0",
+  "apkUrl": "https://chatechat.onrender.com/download/apk",
+  "releaseNotes": "In-app Auto-Update, Android Back Gesture, Long-press Done/Delete, Message Copy, Single Notification & Zero-Data-Loss Cloud Sync",
+  "forceUpdate": false,
+  "updatedAt": "2026-11-28T11:45:00.000Z"
+}

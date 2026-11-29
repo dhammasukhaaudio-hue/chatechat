@@ -88,8 +88,38 @@ app.use('/api/v1/admin', adminRouter);
 app.use('/api/v1/auth', authRouter);
 
 // =========================================================================
-// Mobile Android APK Download Service (Capacitor Standalone APK)
+// Mobile Android APK Download & App Version Check Service
 // =========================================================================
+app.get(['/api/v1/app/version', '/app/version'], (_req, res) => {
+  const versionPaths = [
+    path.resolve(__dirname, '../static/releases/version.json'),
+    path.resolve(__dirname, '../../api/static/releases/version.json'),
+    path.resolve(__dirname, '../../apps/api/static/releases/version.json'),
+    path.resolve(process.cwd(), 'apps/api/static/releases/version.json'),
+    path.resolve(process.cwd(), 'static/releases/version.json'),
+  ];
+
+  let versionData: any = {
+    versionCode: 2,
+    versionName: '1.1.0',
+    apkUrl: 'https://chatechat.onrender.com/download/apk',
+    releaseNotes: 'Latest ChateChat Update',
+    forceUpdate: false,
+  };
+
+  for (const vp of versionPaths) {
+    if (fs.existsSync(vp)) {
+      try {
+        versionData = JSON.parse(fs.readFileSync(vp, 'utf-8'));
+        break;
+      } catch {}
+    }
+  }
+
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  return res.json({ success: true, ...versionData });
+});
+
 app.get(['/download/apk', '/app.apk', '/apk', '/dl', '/download/chatechat.apk'], (_req, res) => {
   const possiblePaths = [
     path.resolve(__dirname, '../static/releases/ChateChat.apk'),
@@ -104,8 +134,11 @@ app.get(['/download/apk', '/app.apk', '/apk', '/dl', '/download/chatechat.apk'],
 
   for (const apkPath of possiblePaths) {
     if (fs.existsSync(apkPath)) {
+      const stat = fs.statSync(apkPath);
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.setHeader('Content-Type', 'application/vnd.android.package-archive');
       res.setHeader('Content-Disposition', 'attachment; filename="ChateChat.apk"');
+      res.setHeader('Content-Length', stat.size.toString());
       return res.download(apkPath, 'ChateChat.apk', (err) => {
         if (err && !res.headersSent) {
           res.status(500).json({ status: 'error', message: 'Download error' });
@@ -149,13 +182,22 @@ app.get(['/download/apk', '/app.apk', '/apk', '/dl', '/download/chatechat.apk'],
 const DASHBOARD_OUT = path.resolve(__dirname, '../../dashboard/out');
 if (fs.existsSync(DASHBOARD_OUT)) {
   console.log(`📦 Serving static dashboard from ${DASHBOARD_OUT}`);
-  app.use(express.static(DASHBOARD_OUT));
+  app.use(
+    express.static(DASHBOARD_OUT, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html')) {
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        }
+      },
+    })
+  );
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api') || req.path.startsWith('/health') || req.path.startsWith('/admin')) {
       return next();
     }
     const indexPath = path.join(DASHBOARD_OUT, 'index.html');
     if (fs.existsSync(indexPath)) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       return res.sendFile(indexPath);
     }
     return next();

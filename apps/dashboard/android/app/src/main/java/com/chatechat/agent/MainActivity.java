@@ -9,6 +9,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
 import android.media.Ringtone;
@@ -28,11 +29,15 @@ import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import com.getcapacitor.BridgeActivity;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -65,6 +70,14 @@ public class MainActivity extends BridgeActivity {
     private volatile boolean isInitialPollComplete = false;
     private volatile boolean isAppInForeground = false;
 
+    // In-App Auto-Update state
+    private volatile boolean isUpdateCheckRunning = false;
+    private volatile boolean isDownloadingUpdate = false;
+    private volatile long lastUpdateCheckTime = 0L;
+    private volatile File pendingUpdateApkFile = null;
+    private volatile String pendingUpdateVersionName = null;
+    private volatile boolean pendingInstallAfterPermission = false;
+
     public class NativeAudioInterface {
 
         @JavascriptInterface
@@ -86,6 +99,30 @@ public class MainActivity extends BridgeActivity {
                 }
             }
             startNativePoller();
+        }
+
+        @JavascriptInterface
+        public String getAppVersionName() {
+            return getInstalledVersionName();
+        }
+
+        @JavascriptInterface
+        public long getAppVersionCode() {
+            return getInstalledVersionCode();
+        }
+
+        @JavascriptInterface
+        public void checkForAppUpdate(boolean manual) {
+            checkForUpdateAsync(manual);
+        }
+
+        @JavascriptInterface
+        public void installDownloadedUpdate() {
+            if (pendingUpdateApkFile != null && pendingUpdateApkFile.exists()) {
+                runOnUiThread(() -> launchApkInstaller(pendingUpdateApkFile));
+            } else {
+                checkForUpdateAsync(true);
+            }
         }
 
         @JavascriptInterface
@@ -151,6 +188,13 @@ public class MainActivity extends BridgeActivity {
         setupNativeInterface();
         startNativePoller();
 
+        // Schedule automatic in-app update check 2.5s after launch
+        Executors.newSingleThreadScheduledExecutor().schedule(
+                () -> checkForUpdateAsync(false),
+                2500,
+                TimeUnit.MILLISECONDS
+        );
+
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
@@ -184,6 +228,18 @@ public class MainActivity extends BridgeActivity {
         isAppInForeground = true;
         setupNativeInterface();
         startNativePoller();
+
+        if (pendingInstallAfterPermission && pendingUpdateApkFile != null && pendingUpdateApkFile.exists()) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getPackageManager().canRequestPackageInstalls()) {
+                pendingInstallAfterPermission = false;
+                launchApkInstaller(pendingUpdateApkFile);
+                return;
+            }
+        }
+
+        if (System.currentTimeMillis() - lastUpdateCheckTime > 15 * 60 * 1000L) {
+            checkForUpdateAsync(false);
+        }
     }
 
     @Override
@@ -198,6 +254,232 @@ public class MainActivity extends BridgeActivity {
             }
         } catch (Exception ignored) {}
         startNativePoller();
+    }
+
+    private String getInstalledVersionName() {
+        try {
+            PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return pInfo.versionName != null ? pInfo.versionName : "1.1.0";
+        } catch (Exception ignored) {
+            return "1.1.0";
+        }
+    }
+
+    private long getInstalledVersionCode() {
+        try {
+            PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                return pInfo.getLongVersionCode();
+            }
+            return pInfo.versionCode;
+        } catch (Exception ignored) {
+            return 2L;
+        }
+    }
+
+    private void notifyWebUpdateState(String status, String versionName, int progress, String message) {
+        try {
+            JSONObject json = new JSONObject();
+            json.put("status", status);
+            json.put("versionName", versionName != null ? versionName : "");
+            json.put("progress", progress);
+            json.put("message", message != null ? message : "");
+            final String script = "try{ window.__chatechatOnUpdateEvent && window.__chatechatOnUpdateEvent(" + json.toString() + "); }catch(e){}";
+            runOnUiThread(() -> {
+                try {
+                    WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+                    if (webView != null) {
+                        webView.evaluateJavascript(script, null);
+                    }
+                } catch (Exception ignored) {}
+            });
+        } catch (Exception ignored) {}
+    }
+
+    private void checkForUpdateAsync(boolean manual) {
+        if (isUpdateCheckRunning || isDownloadingUpdate) {
+            return;
+        }
+        isUpdateCheckRunning = true;
+        lastUpdateCheckTime = System.currentTimeMillis();
+
+        Executors.newSingleThreadExecutor().execute(() -> {
+            HttpURLConnection conn = null;
+            HttpURLConnection dlConn = null;
+            try {
+                String baseUrl = getSetting(PREF_BASE_URL, "https://chatechat.onrender.com");
+                if (baseUrl.endsWith("/")) {
+                    baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
+                }
+
+                URL url = new URL(baseUrl + "/api/v1/app/version?t=" + System.currentTimeMillis());
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(6000);
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setRequestProperty("Cache-Control", "no-cache");
+
+                if (conn.getResponseCode() != 200) {
+                    if (manual) {
+                        notifyWebUpdateState("error", getInstalledVersionName(), 0, "Update စစ်ဆေးမှု မအောင်မြင်ပါ (Server မအားလပ်သေးပါ)");
+                    }
+                    return;
+                }
+
+                BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line);
+                }
+                reader.close();
+
+                JSONObject verJson = new JSONObject(sb.toString());
+                long serverVersionCode = verJson.optLong("versionCode", 0L);
+                String serverVersionName = verJson.optString("versionName", "1.1.0");
+                String apkUrl = verJson.optString("apkUrl", baseUrl + "/download/apk");
+                if (apkUrl == null || apkUrl.trim().isEmpty()) {
+                    apkUrl = baseUrl + "/download/apk";
+                }
+
+                long currentCode = getInstalledVersionCode();
+                if (serverVersionCode <= currentCode) {
+                    if (manual) {
+                        notifyWebUpdateState("up_to_date", getInstalledVersionName(), 100, "နောက်ဆုံးဗားရှင်း (v" + getInstalledVersionName() + ") ဖြစ်နေပါပြီ");
+                    }
+                    return;
+                }
+
+                File updatesDir = new File(getCacheDir(), "updates");
+                if (!updatesDir.exists()) {
+                    updatesDir.mkdirs();
+                }
+
+                File targetApk = new File(updatesDir, "ChateChat-v" + serverVersionCode + ".apk");
+                if (targetApk.exists() && targetApk.length() > 500_000L) {
+                    pendingUpdateApkFile = targetApk;
+                    pendingUpdateVersionName = serverVersionName;
+                    notifyWebUpdateState("ready", serverVersionName, 100, "ဗားရှင်းသစ် v" + serverVersionName + " အသင့်ဖြစ်ပါပြီ (Data မပျောက်ပါ)");
+                    runOnUiThread(() -> launchApkInstaller(targetApk));
+                    return;
+                }
+
+                isDownloadingUpdate = true;
+                pendingUpdateVersionName = serverVersionName;
+                notifyWebUpdateState("downloading", serverVersionName, 0, "Update အသစ် v" + serverVersionName + " ကို ဒေါင်းလုဒ်ဆွဲနေပါသည်...");
+
+                URL dlUrl = new URL(apkUrl);
+                dlConn = (HttpURLConnection) dlUrl.openConnection();
+                dlConn.setInstanceFollowRedirects(true);
+                dlConn.setRequestMethod("GET");
+                dlConn.setConnectTimeout(15000);
+                dlConn.setReadTimeout(30000);
+
+                if (dlConn.getResponseCode() != 200) {
+                    if (manual) {
+                        notifyWebUpdateState("error", serverVersionName, 0, "APK ဒေါင်းလုဒ်ဆွဲရာတွင် အမှားအယွင်းရှိနေပါသည်");
+                    }
+                    return;
+                }
+
+                long contentLength = dlConn.getContentLengthLong();
+                File tempFile = new File(updatesDir, "ChateChat-v" + serverVersionCode + ".tmp");
+                if (tempFile.exists()) tempFile.delete();
+
+                InputStream in = dlConn.getInputStream();
+                FileOutputStream out = new FileOutputStream(tempFile);
+                byte[] buffer = new byte[16384];
+                int bytesRead;
+                long totalRead = 0;
+                int lastNotifiedPct = -1;
+                boolean validZipHeader = false;
+                boolean firstChunk = true;
+
+                while ((bytesRead = in.read(buffer)) != -1) {
+                    if (firstChunk) {
+                        firstChunk = false;
+                        if (bytesRead >= 2 && buffer[0] == 'P' && buffer[1] == 'K') {
+                            validZipHeader = true;
+                        }
+                    }
+                    out.write(buffer, 0, bytesRead);
+                    totalRead += bytesRead;
+                    if (contentLength > 0) {
+                        int pct = (int) ((totalRead * 100L) / contentLength);
+                        if (pct >= lastNotifiedPct + 5 || pct == 100) {
+                            lastNotifiedPct = pct;
+                            notifyWebUpdateState("downloading", serverVersionName, pct, "Update v" + serverVersionName + " ဒေါင်းလုဒ်ဆွဲနေသည် (" + pct + "%)...");
+                        }
+                    }
+                }
+                out.flush();
+                out.close();
+                in.close();
+
+                if (!validZipHeader || tempFile.length() < 500_000L) {
+                    tempFile.delete();
+                    if (manual) {
+                        notifyWebUpdateState("error", serverVersionName, 0, "ဒေါင်းလုဒ်ရရှိသော ဖိုင်မပြည့်စုံပါ");
+                    }
+                    return;
+                }
+
+                // Clean older update APKs
+                File[] existingFiles = updatesDir.listFiles();
+                if (existingFiles != null) {
+                    for (File f : existingFiles) {
+                        if (!f.equals(tempFile) && f.getName().endsWith(".apk")) {
+                            f.delete();
+                        }
+                    }
+                }
+
+                if (targetApk.exists()) targetApk.delete();
+                if (tempFile.renameTo(targetApk)) {
+                    pendingUpdateApkFile = targetApk;
+                    notifyWebUpdateState("ready", serverVersionName, 100, "ဗားရှင်းသစ် v" + serverVersionName + " ဒေါင်းလုဒ်ပြီးပါပြီ (Data မပျောက်ပါ)");
+                    runOnUiThread(() -> launchApkInstaller(targetApk));
+                }
+            } catch (Exception e) {
+                if (manual) {
+                    notifyWebUpdateState("error", getInstalledVersionName(), 0, "Update စစ်ဆေး၍ မရပါ: " + e.getMessage());
+                }
+            } finally {
+                isDownloadingUpdate = false;
+                isUpdateCheckRunning = false;
+                if (conn != null) conn.disconnect();
+                if (dlConn != null) dlConn.disconnect();
+            }
+        });
+    }
+
+    private void launchApkInstaller(File apkFile) {
+        try {
+            if (apkFile == null || !apkFile.exists()) return;
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+                pendingInstallAfterPermission = true;
+                notifyWebUpdateState(
+                        "permission_required",
+                        pendingUpdateVersionName,
+                        100,
+                        "Update တပ်ဆင်ရန် 'Allow from this source' ကို ခွင့်ပြုပေးပါ (အကောင့်/Data မပျောက်ပါ)"
+                );
+                Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                permIntent.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(permIntent);
+                return;
+            }
+
+            Uri apkUri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apkFile);
+            Intent installIntent = new Intent(Intent.ACTION_VIEW);
+            installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(installIntent);
+        } catch (Exception e) {
+            notifyWebUpdateState("error", pendingUpdateVersionName, 0, "Installer ဖွင့်၍မရပါ: " + e.getMessage());
+        }
     }
 
     private void saveSetting(String key, String value) {

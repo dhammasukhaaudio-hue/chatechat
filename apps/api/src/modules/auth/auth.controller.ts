@@ -364,3 +364,46 @@ authRouter.post('/reset-password/verify-and-reset', (req: Request, res: Response
     message: `${updatedUser.name} အတွက် စကားဝှက် အသစ်အား အောင်မြင်စွာ ပြောင်းလဲသတ်မှတ်ပြီးပါပြီ!`,
   });
 });
+
+/**
+ * 8. Update Authenticated User / Shop Profile (Persisted to Supabase & Prisma)
+ */
+authRouter.post('/update-profile', (req: Request, res: Response) => {
+  const { userId, identifier, name, phone, shopName } = req.body || {};
+
+  let user = userId ? userStore.getById(userId) : undefined;
+  if (!user && identifier) {
+    user = userStore.findByIdentifier(identifier.toString());
+  }
+
+  if (!user) {
+    return res.status(404).json({
+      success: false,
+      error: 'အသုံးပြုသူ အကောင့် ရှာမတွေ့ပါ',
+    });
+  }
+
+  const updates: any = {};
+  if (typeof name === 'string' && name.trim()) updates.name = name.trim();
+  if (phone !== undefined && phone !== null) updates.phone = String(phone).trim();
+  if (typeof shopName === 'string' && shopName.trim()) updates.shopName = shopName.trim();
+
+  const updated = userStore.updateUser(user.id, updates);
+
+  return res.json({
+    success: true,
+    user: updated
+      ? {
+          id: updated.id,
+          name: updated.name,
+          email: updated.email,
+          phone: updated.phone || '',
+          role: updated.role,
+          userType: updated.userType,
+          shopName: updated.shopName,
+          organizationId: updated.organizationId,
+          organizationName: updated.shopName,
+        }
+      : undefined,
+  });
+});

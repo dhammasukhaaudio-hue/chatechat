@@ -88,12 +88,16 @@ class TelegramPollingService {
   private isRunning: boolean = false;
   private io: SocketIOServer | null = null;
   private pollAbortController: AbortController | null = null;
+  private pollingLoops = new Map<string, { isRunning: boolean; abortController: AbortController | null; errorCount: number }>();
   private pollingErrorCount: number = 0;
   private lastMessageTimestamp: string | null = null;
   private idleCheckerTimer: NodeJS.Timeout | null = null;
   private sentClientMessageIds = new Map<string, number>();
   private processedUpdateKeys = new Map<string, number>();
   private lastAutoReplyPerChat = new Map<string, number>();
+  private dbReadyPromise: Promise<void>;
+  private configsRestoredFromDb = false;
+  private chatsRestoredFromDb = false;
 
   private isUpdateProcessed(key: string): boolean {
     const now = Date.now();
@@ -112,9 +116,28 @@ class TelegramPollingService {
   }
 
   constructor() {
-    this.loadConfig();
-    this.restoreChatsFromDb();
+    this.loadLocalConfig();
+    this.dbReadyPromise = Promise.all([
+      this.restoreConfigsFromDb(),
+      this.restoreChatsFromDb(),
+    ]).then(() => {}).catch(() => {});
     this.startIdleHandbackChecker();
+  }
+
+  private mergeCustomerData(existingCust: any = {}, incomingCust: any = {}) {
+    return {
+      ...existingCust,
+      ...incomingCust,
+      name: incomingCust.name || existingCust.name,
+      phone: incomingCust.phone || existingCust.phone || '',
+      address: incomingCust.address || existingCust.address || '',
+      city: incomingCust.city || existingCust.city || '',
+      notes: incomingCust.notes || existingCust.notes || '',
+      tags: (existingCust.tags && existingCust.tags.length > 0) ? existingCust.tags : (incomingCust.tags || ['Telegram Customer']),
+      totalOrders: Math.max(existingCust.totalOrders || 0, incomingCust.totalOrders || 0),
+      totalSpentMmk: Math.max(existingCust.totalSpentMmk || 0, incomingCust.totalSpentMmk || 0),
+      identities: (incomingCust.identities && incomingCust.identities.length > 0) ? incomingCust.identities : (existingCust.identities || []),
+    };
   }
 
   private async restoreChatsFromDb() {
@@ -126,7 +149,7 @@ class TelegramPollingService {
         if (fs.existsSync(CHATS_FILE)) {
           try { localChats = JSON.parse(fs.readFileSync(CHATS_FILE, 'utf-8')); } catch {}
         }
-        // Merge Supabase chats with local chats to preserve all history across updates
+        // Merge Supabase chats with local chats to preserve all history & customer CRM fields across updates
         const merged: Record<string, any> = { ...dbChats };
         for (const [k, v] of Object.entries(localChats)) {
           if (!merged[k]) {
@@ -137,8 +160,9 @@ class TelegramPollingService {
             const msgMap = new Map();
             for (const m of existingMsgs) msgMap.set(m.id, m);
             for (const m of newMsgs) msgMap.set(m.id, m);
+            const mergedCustomer = this.mergeCustomerData(merged[k].conv?.customer, v.conv?.customer);
             merged[k] = {
-              conv: { ...merged[k].conv, ...v.conv },
+              conv: { ...merged[k].conv, ...v.conv, customer: mergedCustomer },
               messages: Array.from(msgMap.values()).sort(
                 (a: any, b: any) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
               )
@@ -150,6 +174,8 @@ class TelegramPollingService {
       }
     } catch (e: any) {
       console.warn('⚠️ [PERSISTENCE] Telegram chats restore warning:', e?.message);
+    } finally {
+      this.chatsRestoredFromDb = true;
     }
   }
 
@@ -182,7 +208,7 @@ class TelegramPollingService {
     }, 20000);
   }
 
-  private loadConfig() {
+  private loadLocalConfig() {
     try {
       if (fs.existsSync(CONFIG_FILE)) {
         const raw = fs.readFileSync(CONFIG_FILE, 'utf-8');
@@ -199,43 +225,67 @@ class TelegramPollingService {
     } catch (e) {
       console.warn('⚠️ Could not load telegram-bot.json:', e);
     }
-    // Restore from Supabase persistent store
-    PersistentStore.get<Record<string, TelegramBotConfig>>('telegram_bots').then((dbConfigs) => {
+  }
+
+  private async restoreConfigsFromDb() {
+    try {
+      const dbConfigs = await PersistentStore.get<Record<string, TelegramBotConfig>>('telegram_bots');
       if (dbConfigs && typeof dbConfigs === 'object') {
         let changed = false;
         for (const [org, cfg] of Object.entries(dbConfigs)) {
-          if (!this.configs[org]) {
-            this.configs[org] = cfg;
+          if (cfg && cfg.token) {
+            const normKey = org.toLowerCase().trim();
+            this.configs[normKey] = {
+              ...this.configs[normKey],
+              ...cfg,
+              lastOffset: Math.max(this.configs[normKey]?.lastOffset || 0, cfg.lastOffset || 0),
+            };
             changed = true;
           }
         }
         if (changed) {
           if (!this.config) {
             this.config = Object.values(this.configs)[0] || null;
+          } else {
+            const currKey = (this.config.organizationId || 'org_royal').toLowerCase().trim();
+            if (this.configs[currKey]) this.config = this.configs[currKey];
           }
           this.saveConfig(false);
           console.log(`🌐 [PERSISTENCE] Restored ${Object.keys(this.configs).length} Telegram bots from Supabase persistent store`);
         }
       }
-    }).catch(() => {});
+    } catch (e: any) {
+      console.warn('⚠️ [PERSISTENCE] Telegram bots restore warning:', e?.message);
+    } finally {
+      this.configsRestoredFromDb = true;
+    }
   }
 
-  private saveConfig(syncDb = true) {
+  private saveConfig(syncDb = true, forceSync = false) {
     try {
       if (!fs.existsSync(DATA_DIR)) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
       }
       if (this.config) {
-        const orgKey = (this.config.organizationId || 'org_royal').toLowerCase();
+        const orgKey = (this.config.organizationId || 'org_royal').toLowerCase().trim();
         this.configs[orgKey] = { ...this.config };
       }
       fs.writeFileSync(CONFIG_FILE, JSON.stringify(this.configs, null, 2), 'utf-8');
     } catch (e) {
       console.error('❌ Failed to save telegram config:', e);
     }
-    if (syncDb) {
+    if (syncDb && (this.configsRestoredFromDb || forceSync)) {
       PersistentStore.set('telegram_bots', this.configs).catch(() => {});
     }
+  }
+
+  public getBotConfigForOrg(organizationId?: string): TelegramBotConfig | null {
+    if (organizationId) {
+      const orgKey = organizationId.toLowerCase().trim();
+      if (this.configs[orgKey]) return this.configs[orgKey];
+      if (this.config?.organizationId?.toLowerCase().trim() === orgKey) return this.config;
+    }
+    return this.config || Object.values(this.configs)[0] || null;
   }
 
   public getStatus(organizationId?: string) {
@@ -246,9 +296,12 @@ class TelegramPollingService {
 
     const isThisOrg = queryOrg === 'all' || (targetConfig && targetConfig.organizationId?.toLowerCase() === queryOrg);
     const isBotActive = isThisOrg && !!targetConfig?.isActive;
+    const orgLoopRunning = queryOrg === 'all'
+      ? (this.isRunning || Array.from(this.pollingLoops.values()).some((l) => l.isRunning))
+      : !!this.pollingLoops.get(queryOrg)?.isRunning;
 
     return {
-      isRunning: this.isRunning && isBotActive,
+      isRunning: (orgLoopRunning || this.isRunning) && isBotActive,
       botUsername: isThisOrg && targetConfig?.username ? `@${targetConfig.username}` : null,
       botName: isThisOrg ? (targetConfig?.firstName || null) : null,
       botId: isThisOrg ? (targetConfig?.botId || null) : null,
@@ -287,10 +340,11 @@ class TelegramPollingService {
   ): Promise<{ success: boolean; botUsername?: string; botId?: string; error?: string; webhookUrl?: string; mode?: string }> {
     if (io) this.io = io;
     const cleanToken = token.trim().replace(/^["']|["']$/g, '').trim();
+    const orgKey = (organizationId || 'org_royal').toLowerCase().trim();
 
     try {
       // 1. Validate token with getMe
-      console.log(`🤖 [TELEGRAM] Verifying Bot Token with Telegram API...`);
+      console.log(`🤖 [TELEGRAM] Verifying Bot Token for ${orgKey} with Telegram API...`);
       const meData = await telegramFetch(`https://api.telegram.org/bot${cleanToken}/getMe`);
 
       if (!meData || !meData.ok || !meData.result) {
@@ -301,13 +355,33 @@ class TelegramPollingService {
       }
 
       const bot = meData.result;
-      console.log(`✅ [TELEGRAM] Bot Verified: @${bot.username} (${bot.first_name})`);
+      console.log(`✅ [TELEGRAM] Bot Verified: @${bot.username} (${bot.first_name}) for ${orgKey}`);
 
       const effectiveMode = options?.mode || (options?.forwardWebhookUrl ? 'WEBHOOK_RELAY' : 'POLLING');
       const webhookUrl = `https://chatechat.onrender.com/api/v1/webhooks/telegram/${bot.id}`;
 
-      // Stop any running polling loop first
-      this.stop();
+      // Stop only any previously running polling loop for THIS organization
+      this.stopLoopForOrg(orgKey);
+
+      const newBotConfig: TelegramBotConfig = {
+        token: cleanToken,
+        botId: bot.id.toString(),
+        username: bot.username || `bot_${bot.id}`,
+        firstName: bot.first_name || 'Telegram Bot',
+        organizationId,
+        isActive: true,
+        lastOffset: this.configs[orgKey]?.lastOffset || 0,
+        forwardWebhookUrl: effectiveMode === 'POLLING' ? undefined : (options?.forwardWebhookUrl?.trim() || undefined),
+        disableAutoReply: effectiveMode === 'POLLING' ? false : (options?.disableAutoReply ?? false),
+        mode: effectiveMode,
+        webhookUrl,
+        assignAllAgents: options?.assignAllAgents ?? true,
+      };
+
+      this.config = newBotConfig;
+      this.configs[orgKey] = { ...newBotConfig };
+      this.configsRestoredFromDb = true;
+      this.saveConfig(true, true);
 
       if (effectiveMode === 'WEBHOOK_RELAY') {
         // Register ChateChat Webhook on Telegram!
@@ -323,37 +397,17 @@ class TelegramPollingService {
       } else {
         // Mode is POLLING: Delete any existing webhook so Telegram allows getUpdates long polling
         try {
-          console.log(`🔄 [TELEGRAM] Deleting any existing webhook to enable 24/7 Long Polling...`);
+          console.log(`🔄 [TELEGRAM] Deleting any existing webhook to enable 24/7 Long Polling for ${orgKey}...`);
           const delData = await telegramFetch(`https://api.telegram.org/bot${cleanToken}/deleteWebhook?drop_pending_updates=false`);
           console.log(`📡 [TELEGRAM] Webhook status reset:`, delData?.ok ? 'Ready for Long Polling' : delData?.description);
         } catch (delErr) {
           console.warn('⚠️ [TELEGRAM] deleteWebhook call warning:', delErr);
         }
 
-        // Start polling loop
+        // Start dedicated per-org polling loop
         this.isRunning = true;
-        this.pollingErrorCount = 0;
-        this.runPollingLoop();
+        this.startPollingLoopForOrg(orgKey);
       }
-
-      // 3. Update configuration
-      const orgKey = (organizationId || 'org_royal').toLowerCase();
-      this.config = {
-        token: cleanToken,
-        botId: bot.id.toString(),
-        username: bot.username || `bot_${bot.id}`,
-        firstName: bot.first_name || 'Telegram Bot',
-        organizationId,
-        isActive: true,
-        lastOffset: this.configs[orgKey]?.lastOffset || this.config?.lastOffset || 0,
-        forwardWebhookUrl: effectiveMode === 'POLLING' ? undefined : (options?.forwardWebhookUrl?.trim() || undefined),
-        disableAutoReply: effectiveMode === 'POLLING' ? false : (options?.disableAutoReply ?? false),
-        mode: effectiveMode,
-        webhookUrl,
-        assignAllAgents: options?.assignAllAgents ?? true,
-      };
-      this.configs[orgKey] = { ...this.config };
-      this.saveConfig();
 
       if (prisma && typeof prisma.channelConnection?.upsert === 'function') {
         const orgId = organizationId || 'org_royal';
@@ -399,23 +453,28 @@ class TelegramPollingService {
     }
   }
 
+  private stopLoopForOrg(orgKey: string) {
+    const loop = this.pollingLoops.get(orgKey);
+    if (loop) {
+      loop.isRunning = false;
+      if (loop.abortController) {
+        try { loop.abortController.abort(); } catch {}
+        loop.abortController = null;
+      }
+    }
+  }
+
   /**
    * Stop polling
    */
   public stop(organizationId?: string) {
-    this.isRunning = false;
-    if (this.pollAbortController) {
-      try {
-        this.pollAbortController.abort();
-      } catch {}
-      this.pollAbortController = null;
-    }
     if (organizationId) {
       const orgKey = organizationId.toLowerCase().trim();
+      this.stopLoopForOrg(orgKey);
       if (this.configs[orgKey]) {
         this.configs[orgKey].isActive = false;
       }
-      if (this.config && (this.config.organizationId || 'org_royal').toLowerCase() === orgKey) {
+      if (this.config && (this.config.organizationId || 'org_royal').toLowerCase().trim() === orgKey) {
         this.config.isActive = false;
       }
       if (prisma && typeof prisma.channelConnection?.updateMany === 'function') {
@@ -424,31 +483,48 @@ class TelegramPollingService {
           data: { isActive: false },
         }).catch(() => {});
       }
-    } else if (this.config) {
-      this.config.isActive = false;
-      const orgKey = (this.config.organizationId || 'org_royal').toLowerCase();
-      if (this.configs[orgKey]) {
-        this.configs[orgKey].isActive = false;
+      this.isRunning = Array.from(this.pollingLoops.values()).some((l) => l.isRunning);
+    } else {
+      this.isRunning = false;
+      for (const orgKey of this.pollingLoops.keys()) {
+        this.stopLoopForOrg(orgKey);
+      }
+      if (this.pollAbortController) {
+        try {
+          this.pollAbortController.abort();
+        } catch {}
+        this.pollAbortController = null;
+      }
+      if (this.config) {
+        this.config.isActive = false;
+        const orgKey = (this.config.organizationId || 'org_royal').toLowerCase().trim();
+        if (this.configs[orgKey]) {
+          this.configs[orgKey].isActive = false;
+        }
       }
     }
-    this.saveConfig();
-    console.log('🛑 [TELEGRAM] Polling stopped');
+    this.saveConfig(true, true);
+    console.log(`🛑 [TELEGRAM] Polling stopped${organizationId ? ` for ${organizationId}` : ''}`);
   }
 
   /**
-   * Continuous Long Polling Loop (getUpdates)
+   * Continuous Long Polling Loop per Organization (getUpdates)
    */
-  private async runPollingLoop() {
-    console.log(`🚀 [TELEGRAM] 24/7 Live Long Polling Started for @${this.config?.username}`);
+  private async startPollingLoopForOrg(orgKey: string) {
+    const loopState = { isRunning: true, abortController: null as AbortController | null, errorCount: 0 };
+    this.pollingLoops.set(orgKey, loopState);
 
-    while (this.isRunning && this.config?.token) {
+    const initialCfg = this.configs[orgKey];
+    console.log(`🚀 [TELEGRAM] 24/7 Live Long Polling Started for @${initialCfg?.username} (${orgKey})`);
+
+    while (loopState.isRunning && this.configs[orgKey]?.token && this.configs[orgKey]?.isActive) {
+      const cfg = this.configs[orgKey];
       try {
-        const offset = this.config.lastOffset || 0;
-        this.pollAbortController = new AbortController();
+        const offset = cfg.lastOffset || 0;
+        loopState.abortController = new AbortController();
 
-        // 25 second long polling timeout
-        const url = `https://api.telegram.org/bot${this.config.token}/getUpdates?offset=${offset}&timeout=25&allowed_updates=["message","edited_message"]`;
-        const res = await fetch(url, { signal: this.pollAbortController.signal });
+        const url = `https://api.telegram.org/bot${cfg.token}/getUpdates?offset=${offset}&timeout=25&allowed_updates=["message","edited_message"]`;
+        const res = await fetch(url, { signal: loopState.abortController.signal });
 
         if (!res.ok) {
           throw new Error(`HTTP Error ${res.status}: ${res.statusText}`);
@@ -457,28 +533,34 @@ class TelegramPollingService {
         const data = await res.json() as any;
 
         if (data && data.ok && Array.isArray(data.result)) {
-          this.pollingErrorCount = 0;
+          loopState.errorCount = 0;
           for (const update of data.result) {
-            // Advance offset immediately so we do not re-process
-            this.config.lastOffset = update.update_id + 1;
-            this.saveConfig();
+            cfg.lastOffset = update.update_id + 1;
+            this.configs[orgKey] = cfg;
+            if (this.config && (this.config.organizationId || '').toLowerCase().trim() === orgKey) {
+              this.config.lastOffset = cfg.lastOffset;
+            }
+            this.saveConfig(false);
 
-            await this.processTelegramUpdate(update);
+            await this.processTelegramUpdate(update, cfg.organizationId, cfg);
+          }
+          if (data.result.length > 0) {
+            this.saveConfig(true);
           }
         } else if (data && !data.ok) {
-          console.warn(`⚠️ [TELEGRAM API Warning]: ${data.description}`);
+          console.warn(`⚠️ [TELEGRAM API Warning (${orgKey})]: ${data.description}`);
           if (data.description?.includes('webhook is active')) {
-            await fetch(`https://api.telegram.org/bot${this.config.token}/deleteWebhook`);
+            await fetch(`https://api.telegram.org/bot${cfg.token}/deleteWebhook`);
           }
           await new Promise((r) => setTimeout(r, 3000));
         }
       } catch (err: any) {
-        if (!this.isRunning) break;
+        if (!loopState.isRunning) break;
         if (err.name === 'AbortError') continue;
 
-        this.pollingErrorCount++;
-        const backoffMs = Math.min(1000 * Math.pow(1.5, this.pollingErrorCount), 10000);
-        console.warn(`⚠️ [TELEGRAM Polling Error]: ${err.message}. Retrying in ${Math.round(backoffMs / 1000)}s...`);
+        loopState.errorCount++;
+        const backoffMs = Math.min(1000 * Math.pow(1.5, loopState.errorCount), 10000);
+        console.warn(`⚠️ [TELEGRAM Polling Error (${orgKey})]: ${err.message}. Retrying in ${Math.round(backoffMs / 1000)}s...`);
         await new Promise((r) => setTimeout(r, backoffMs));
       }
     }
@@ -487,7 +569,7 @@ class TelegramPollingService {
   /**
    * Process a single incoming Telegram Update and dispatch via Socket.IO
    */
-  public async processTelegramUpdate(update: any, explicitOrgId?: string) {
+  public async processTelegramUpdate(update: any, explicitOrgId?: string, explicitBotConfig?: TelegramBotConfig) {
     if (!update) return;
 
     const msg = update.message || update.edited_message;
@@ -512,10 +594,11 @@ class TelegramPollingService {
 
     // Check if human agent is currently active on this conversation
     const savedConv = this.getSavedConversation(convId);
+    const activeCfg = explicitBotConfig || this.getBotConfigForOrg(explicitOrgId || savedConv?.organizationId);
     let isAgentActive = savedConv?.handoverStatus === 'TRANSFERRED_TO_AGENT';
 
     // 3-Minute Agent Inactivity Auto-Handback check
-    const timeoutMs = (this.config?.agentIdleTimeoutMinutes || 3) * 60 * 1000;
+    const timeoutMs = (activeCfg?.agentIdleTimeoutMinutes || 3) * 60 * 1000;
     if (isAgentActive && savedConv?.lastAgentMessageAt) {
       const lastAgentTime = new Date(savedConv.lastAgentMessageAt).getTime();
       const elapsed = Date.now() - lastAgentTime;
@@ -528,11 +611,11 @@ class TelegramPollingService {
 
     // 1. FORWARD RAW UPDATE TO EXTERNAL BOT IF RELAY IS CONFIGURED
     // (If a human agent is actively handling this conversation, silence forwarding so AI bot won't interrupt!)
-    if (this.config?.forwardWebhookUrl) {
+    if (activeCfg?.forwardWebhookUrl) {
       if (isAgentActive) {
         console.log(`⏸️ [TELEGRAM RELAY SILENCED] Human Agent is active on ${convId}. Skipping external AI forward.`);
       } else {
-        this.forwardUpdateToExternalBot(update, this.config.forwardWebhookUrl);
+        this.forwardUpdateToExternalBot(update, activeCfg.forwardWebhookUrl);
       }
     }
 
@@ -553,13 +636,13 @@ class TelegramPollingService {
       text = text || '📷 [Customer ပေးပို့သော ဓာတ်ပုံ / Image]';
       const largest = msg.photo[msg.photo.length - 1];
       try {
-        const fileRes = await fetch(`https://api.telegram.org/bot${this.config?.token}/getFile?file_id=${largest.file_id}`);
+        const fileRes = await fetch(`https://api.telegram.org/bot${activeCfg?.token}/getFile?file_id=${largest.file_id}`);
         const fileData = await fileRes.json() as any;
         if (fileData?.ok && fileData.result?.file_path) {
-          mediaUrl = `https://api.telegram.org/file/bot${this.config?.token}/${fileData.result.file_path}`;
+          mediaUrl = `https://api.telegram.org/file/bot${activeCfg?.token}/${fileData.result.file_path}`;
         }
       } catch {
-        mediaUrl = `https://api.telegram.org/bot${this.config?.token}/getFile?file_id=${largest.file_id}`;
+        mediaUrl = `https://api.telegram.org/bot${activeCfg?.token}/getFile?file_id=${largest.file_id}`;
       }
     } else if (msg?.contact) {
       text = `📱 [ဖုန်းနံပါတ် မျှဝေသည်]: ${msg.contact.phone_number}`;
@@ -573,9 +656,9 @@ class TelegramPollingService {
     this.lastMessageTimestamp = nowIso;
     const custId = `cust_tg_${chatId}`;
     const messageId = msg?.message_id ? `msg_tg_${msg.message_id}` : `msg_tg_${Date.now()}`;
-    const orgId = explicitOrgId || this.config?.organizationId || 'org_royal';
+    const orgId = explicitOrgId || activeCfg?.organizationId || 'org_royal';
 
-    console.log(`📨 [TELEGRAM LIVE INBOUND] From: ${senderName} (${chatId}) - "${text}"`);
+    console.log(`📨 [TELEGRAM LIVE INBOUND] From: ${senderName} (${chatId}) - "${text}" [org=${orgId}]`);
 
     // Prepare Unified Conversation Object (preserve handoverStatus if already assigned to agent)
     const currentHandover = savedConv?.handoverStatus || 'BOT_HANDLING';
@@ -584,7 +667,7 @@ class TelegramPollingService {
       id: convId,
       organizationId: orgId,
       customerId: custId,
-      channelConnectionId: `chan_tg_${this.config?.botId || 'active'}`,
+      channelConnectionId: `chan_tg_${activeCfg?.botId || 'active'}`,
       status: 'ACTIVE',
       handoverStatus: currentHandover,
       channelType: 'TELEGRAM',
@@ -623,7 +706,7 @@ class TelegramPollingService {
       createdAt: nowIso,
     };
 
-    // Save to persistent file
+    // Save to persistent file + Supabase
     this.saveMessageToHistory(convId, conversation, message);
 
     // Emit live event once to all connected agents in this organization
@@ -642,8 +725,8 @@ class TelegramPollingService {
     // STRICT GUARD: ONLY send ChateChat APK promotion if this bot is explicitly @chatechatbot
     // Never send ChateChat APK download links to external bots (like @Salone4dOfficialBot or shops)
     // =========================================================================
-    const isAutoReplyDisabled = !!this.config?.disableAutoReply;
-    const isChateChatBot = (this.config?.username || '').toLowerCase() === 'chatechatbot';
+    const isAutoReplyDisabled = !!activeCfg?.disableAutoReply;
+    const isChateChatBot = (activeCfg?.username || '').toLowerCase() === 'chatechatbot';
 
     if (!isAutoReplyDisabled && !callback && isChateChatBot) {
       const lowerText = text.trim().toLowerCase();
@@ -871,6 +954,56 @@ ${webUrl}
     }
   }
 
+  public updateCustomerInfo(
+    targetId: string,
+    updates: { name?: string; phone?: string; address?: string; city?: string; notes?: string; tags?: string[] }
+  ) {
+    try {
+      const convId = targetId.startsWith('conv_') ? targetId : `conv_tg_${targetId}`;
+      if (!fs.existsSync(CHATS_FILE)) {
+        return { success: false, error: 'Conversation store not found' };
+      }
+      const history = JSON.parse(fs.readFileSync(CHATS_FILE, 'utf-8'));
+      if (!history[convId] || !history[convId].conv) {
+        return { success: false, error: 'Conversation not found' };
+      }
+
+      const existingCust = history[convId].conv.customer || {};
+      const nextCust = {
+        ...existingCust,
+        ...(updates.name !== undefined ? { name: updates.name } : {}),
+        ...(updates.phone !== undefined ? { phone: updates.phone } : {}),
+        ...(updates.address !== undefined ? { address: updates.address } : {}),
+        ...(updates.city !== undefined ? { city: updates.city } : {}),
+        ...(updates.notes !== undefined ? { notes: updates.notes } : {}),
+        ...(updates.tags !== undefined ? { tags: updates.tags } : {}),
+      };
+
+      history[convId].conv.customer = nextCust;
+      history[convId].conv = this.ensureValidConv(convId, history[convId].conv);
+      fs.writeFileSync(CHATS_FILE, JSON.stringify(history, null, 2), 'utf-8');
+      PersistentStore.set('telegram_chats', history).catch(() => {});
+
+      if (prisma && typeof prisma.customer?.updateMany === 'function' && nextCust.id) {
+        prisma.customer
+          .updateMany({
+            where: { id: nextCust.id },
+            data: {
+              ...(updates.phone !== undefined ? { phone: updates.phone } : {}),
+              ...(updates.address !== undefined ? { address: updates.address } : {}),
+              ...(updates.city !== undefined ? { city: updates.city } : {}),
+            },
+          })
+          .catch(() => {});
+      }
+
+      return { success: true, customer: nextCust };
+    } catch (e: any) {
+      console.warn('⚠️ Could not update customer info:', e?.message);
+      return { success: false, error: e?.message };
+    }
+  }
+
   private saveMessageToHistory(convId: string, conv: any, msg: any) {
     try {
       if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -884,7 +1017,8 @@ ${webUrl}
       if (!history[convId]) {
         history[convId] = { conv: this.ensureValidConv(convId, conv), messages: [msg] };
       } else {
-        const mergedConv = { ...history[convId].conv, ...conv };
+        const mergedCustomer = this.mergeCustomerData(history[convId].conv?.customer, conv?.customer);
+        const mergedConv = { ...history[convId].conv, ...conv, customer: mergedCustomer };
         history[convId].conv = this.ensureValidConv(convId, mergedConv);
         const messages = history[convId].messages || [];
         const existingIdx = messages.findIndex(
@@ -904,7 +1038,20 @@ ${webUrl}
       }
 
       fs.writeFileSync(CHATS_FILE, JSON.stringify(history, null, 2), 'utf-8');
-      PersistentStore.set('telegram_chats', history).catch(() => {});
+      if (this.chatsRestoredFromDb) {
+        PersistentStore.set('telegram_chats', history).catch(() => {});
+      } else {
+        this.dbReadyPromise
+          .then(() => {
+            try {
+              if (fs.existsSync(CHATS_FILE)) {
+                const latest = JSON.parse(fs.readFileSync(CHATS_FILE, 'utf-8'));
+                PersistentStore.set('telegram_chats', latest).catch(() => {});
+              }
+            } catch {}
+          })
+          .catch(() => {});
+      }
     } catch (e) {
       console.warn('⚠️ Could not save message to telegram-chats.json:', e);
     }
@@ -1049,7 +1196,11 @@ ${webUrl}
     replyMarkup?: any,
     clientMessageId?: string
   ): Promise<{ success: boolean; externalMessageId?: string; clientMessageId?: string; error?: string }> {
-    if (!this.config?.token) {
+    const convId = `conv_tg_${chatId}`;
+    const savedConv = this.getSavedConversation(convId);
+    const botCfg = this.getBotConfigForOrg(savedConv?.organizationId) || this.config;
+
+    if (!botCfg?.token) {
       return { success: false, error: 'Telegram Bot is not connected or active' };
     }
 
@@ -1069,7 +1220,7 @@ ${webUrl}
     }
 
     try {
-      console.log(`📤 [TELEGRAM OUTBOUND] Sending reply to Chat ID [${chatId}]: "${text.slice(0, 50)}..."`);
+      console.log(`📤 [TELEGRAM OUTBOUND] Sending reply to Chat ID [${chatId}] via @${botCfg.username}: "${text.slice(0, 50)}..."`);
       const bodyPayload: any = {
         chat_id: chatId,
         text,
@@ -1079,7 +1230,7 @@ ${webUrl}
         bodyPayload.reply_markup = replyMarkup;
       }
 
-      let data = (await telegramFetch(`https://api.telegram.org/bot${this.config.token}/sendMessage`, {
+      let data = (await telegramFetch(`https://api.telegram.org/bot${botCfg.token}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: bodyPayload,
@@ -1090,7 +1241,7 @@ ${webUrl}
         const retryAfterMs = ((data.parameters?.retry_after || 1) * 1000) + 200;
         console.warn(`⏳ [TELEGRAM RATE LIMIT 429] Waiting ${retryAfterMs}ms before retrying for Chat [${chatId}]...`);
         await new Promise((resolve) => setTimeout(resolve, retryAfterMs));
-        data = (await telegramFetch(`https://api.telegram.org/bot${this.config.token}/sendMessage`, {
+        data = (await telegramFetch(`https://api.telegram.org/bot${botCfg.token}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: bodyPayload,
@@ -1107,7 +1258,7 @@ ${webUrl}
           plainPayload.reply_markup = replyMarkup;
         }
 
-        data = (await telegramFetch(`https://api.telegram.org/bot${this.config.token}/sendMessage`, {
+        data = (await telegramFetch(`https://api.telegram.org/bot${botCfg.token}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: plainPayload,
@@ -1116,7 +1267,7 @@ ${webUrl}
         if (!data?.ok && data?.error_code === 429) {
           const retryAfterMs = ((data.parameters?.retry_after || 1) * 1000) + 200;
           await new Promise((resolve) => setTimeout(resolve, retryAfterMs));
-          data = (await telegramFetch(`https://api.telegram.org/bot${this.config.token}/sendMessage`, {
+          data = (await telegramFetch(`https://api.telegram.org/bot${botCfg.token}/sendMessage`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: plainPayload,
@@ -1126,7 +1277,6 @@ ${webUrl}
 
       if (data && data.ok) {
         console.log(`✅ [TELEGRAM OUTBOUND SUCCESS] Delivered to Telegram Message ID: ${data.result?.message_id}`);
-        const convId = `conv_tg_${chatId}`;
         const nowIso = new Date().toISOString();
         const isHumanAgent = agentName !== 'ChateChat Bot' && !agentName.toLowerCase().includes('bot');
 
@@ -1156,13 +1306,14 @@ ${webUrl}
         this.saveMessageToHistory(convId, convUpdates, agentMsg);
 
         if (this.io) {
+          const targetOrg = (botCfg.organizationId || savedConv?.organizationId || 'org_royal').toLowerCase().trim();
           const payload = {
-            conversation: { id: convId, lastMessageSnippet: text, lastMessageAt: nowIso, handoverStatus: convUpdates.handoverStatus || 'BOT_HANDLING' },
+            conversation: { id: convId, organizationId: targetOrg, lastMessageSnippet: text, lastMessageAt: nowIso, handoverStatus: convUpdates.handoverStatus || 'BOT_HANDLING' },
             message: agentMsg,
             conversationId: convId,
             clientMessageId,
           };
-          this.io.emit('chat:outgoing_message', payload);
+          this.io.to(`org:${targetOrg}`).emit('chat:outgoing_message', payload);
         }
 
         return {
@@ -1183,34 +1334,45 @@ ${webUrl}
   }
 
   /**
-   * Automatically resume polling if active bot exists on startup
+   * Automatically resume polling for ALL active bots across organizations on startup
    */
-  public autoResume(io: SocketIOServer) {
+  public async autoResume(io: SocketIOServer) {
     this.io = io;
-    // Check if bot was explicitly deactivated/paused
-    if (this.config && this.config.isActive === false) {
-      console.log('⏸️ [TELEGRAM] Bot is paused/inactive (isActive: false). Skipping autoResume.');
-      return;
+    await this.dbReadyPromise;
+
+    const allConfigs = Object.entries(this.configs);
+    let resumedCount = 0;
+
+    for (const [orgKey, cfg] of allConfigs) {
+      if (cfg && cfg.token && cfg.isActive !== false) {
+        console.log(`🔄 [TELEGRAM] Auto-resuming Telegram Bot @${cfg.username || 'bot'} for ${orgKey} (${cfg.mode || 'POLLING'})...`);
+        resumedCount++;
+        this.start(
+          cfg.token,
+          cfg.organizationId || orgKey,
+          io,
+          {
+            forwardWebhookUrl: cfg.forwardWebhookUrl,
+            disableAutoReply: cfg.disableAutoReply,
+            mode: cfg.mode,
+            assignAllAgents: cfg.assignAllAgents,
+          }
+        ).catch((e) => {
+          console.warn(`⚠️ Telegram auto-resume warning for ${orgKey}:`, e.message);
+        });
+      }
     }
-    const envToken = process.env.TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_FINANCE_BOT_TOKEN;
-    const tokenToUse = this.config?.token || envToken?.trim();
-    // Only auto-resume if token exists AND isActive is explicitly true
-    if (tokenToUse && this.config?.isActive) {
-      console.log(`🔄 [TELEGRAM] Auto-resuming Telegram Bot connection (${this.config?.mode || 'POLLING'})...`);
-      this.start(
-        tokenToUse,
-        this.config?.organizationId || 'org_royal',
-        io,
-        {
-          forwardWebhookUrl: this.config?.forwardWebhookUrl,
-          disableAutoReply: this.config?.disableAutoReply,
-          mode: this.config?.mode,
-        }
-      ).catch((e) => {
-        console.warn('⚠️ Telegram auto-resume warning:', e.message);
-      });
-    } else {
-      console.log('⏸️ [TELEGRAM] No active Telegram Bot configured to auto-resume.');
+
+    if (resumedCount === 0) {
+      const envToken = process.env.TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_FINANCE_BOT_TOKEN;
+      if (envToken?.trim() && this.config?.isActive !== false) {
+        console.log(`🔄 [TELEGRAM] Auto-resuming env Telegram Bot...`);
+        this.start(envToken.trim(), this.config?.organizationId || 'org_royal', io).catch((e) => {
+          console.warn('⚠️ Telegram env auto-resume warning:', e.message);
+        });
+      } else {
+        console.log('⏸️ [TELEGRAM] No active Telegram Bots configured to auto-resume.');
+      }
     }
   }
 }

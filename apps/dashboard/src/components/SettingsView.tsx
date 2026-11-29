@@ -86,6 +86,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       );
     } catch {}
 
+    // Persist profile changes to Supabase via Backend API
+    fetch(`${getApiBaseUrl()}/api/v1/auth/update-profile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: currentUser?.id,
+        identifier: currentUser?.email || currentUser?.name,
+        phone: cleanPhone,
+        shopName: cleanName,
+        address: cleanAddr,
+      }),
+    }).catch(() => {});
+
     window.dispatchEvent(new Event('storage'));
     setBusinessSuccess(isMy ? 'လုပ်ငန်းအချက်အလက်များ အောင်မြင်စွာ သိမ်းဆည်းပြီးပါပြီခင်ဗျာ!' : 'Business details saved successfully!');
     setTimeout(() => setBusinessSuccess(null), 3000);
@@ -1501,6 +1514,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 )}
               </div>
+            </div>
+
+            {/* App Version & Auto-Update Status Card */}
+            <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+                  <RefreshCw size={20} />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-sm font-bold text-slate-900">
+                      {isMy ? 'App ဗားရှင်းနှင့် Auto-Update စနစ်' : 'App Version & Auto-Update'}
+                    </h3>
+                    <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded-md text-[11px] font-mono font-bold">
+                      {typeof window !== 'undefined' && (window as any).AndroidNativeAudio?.getAppVersionName
+                        ? `v${(window as any).AndroidNativeAudio.getAppVersionName()}`
+                        : 'v1.1.0 (Web App)'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-emerald-700 font-medium mt-1 flex items-center gap-1.5">
+                    <ShieldCheck size={14} className="shrink-0" />
+                    <span>
+                      {isMy
+                        ? 'Auto-Update ဖွင့်ထားသည် • အကောင့်နှင့် Data များ လုံခြုံစွာ သိမ်းဆည်းထားသည်'
+                        : 'Auto-Update Enabled • Accounts & Customer Data Protected'}
+                    </span>
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== 'undefined' && (window as any).AndroidNativeAudio?.checkForAppUpdate) {
+                    try {
+                      (window as any).AndroidNativeAudio.checkForAppUpdate(true);
+                    } catch {}
+                  } else if (typeof window !== 'undefined') {
+                    window.location.reload();
+                  }
+                }}
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition active:scale-95 shrink-0"
+              >
+                <RefreshCw size={14} />
+                <span>{isMy ? 'Update စစ်ဆေးမည်' : 'Check for Update'}</span>
+              </button>
             </div>
           </div>
         )}

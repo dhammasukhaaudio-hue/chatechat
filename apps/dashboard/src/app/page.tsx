@@ -25,6 +25,9 @@ import {
   Layers,
   Bot,
   Settings as SettingsIcon,
+  Download,
+  ShieldCheck,
+  X,
 } from 'lucide-react';
 
 // Initial Mock Conversations
@@ -388,6 +391,12 @@ export default function InboxPage() {
   const [actionMenuConvId, setActionMenuConvId] = useState<string | null>(null);
   const [statusToast, setStatusToast] = useState<string | null>(null);
   const statusToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [appUpdateState, setAppUpdateState] = useState<{
+    status: string;
+    versionName?: string;
+    progress?: number;
+    message?: string;
+  } | null>(null);
 
   const showToastMessage = (msg: string) => {
     setStatusToast(msg);
@@ -396,6 +405,27 @@ export default function InboxPage() {
       setStatusToast(null);
     }, 2500);
   };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    (window as any).__chatechatOnUpdateEvent = (ev: any) => {
+      if (!ev || !ev.status) return;
+      if (ev.status === 'up_to_date') {
+        showToastMessage(ev.message || 'နောက်ဆုံးဗားရှင်း ဖြစ်နေပါပြီ');
+        setAppUpdateState(null);
+        return;
+      }
+      if (ev.status === 'error') {
+        showToastMessage(ev.message || 'Update စစ်ဆေးမှု မအောင်မြင်ပါ');
+        setAppUpdateState(null);
+        return;
+      }
+      setAppUpdateState(ev);
+    };
+    return () => {
+      delete (window as any).__chatechatOnUpdateEvent;
+    };
+  }, []);
 
   const activeNavRef = useRef(activeNav);
   activeNavRef.current = activeNav;
@@ -1659,6 +1689,67 @@ export default function InboxPage() {
 
   return (
     <div className="flex flex-col lg:flex-row h-full w-full max-w-full overflow-hidden overflow-x-hidden bg-slate-100 font-burmese relative">
+      {appUpdateState && (appUpdateState.status === 'downloading' || appUpdateState.status === 'ready' || appUpdateState.status === 'permission_required') && (
+        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[60] w-[94%] max-w-md bg-slate-900 text-white rounded-2xl shadow-2xl border border-blue-500/40 p-3.5 animate-in fade-in duration-150">
+          <div className="flex items-start justify-between gap-2.5">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-blue-600/30 border border-blue-400/40 flex items-center justify-center shrink-0 text-blue-300 mt-0.5">
+                <Download size={16} />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                  <span>App Update v{appUpdateState.versionName || '1.1.0'}</span>
+                  {appUpdateState.status === 'downloading' && typeof appUpdateState.progress === 'number' && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-600 font-mono">
+                      {appUpdateState.progress}%
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-300 mt-0.5 leading-snug">
+                  {appUpdateState.message}
+                </p>
+                <p className="text-[10px] text-emerald-300 mt-1 flex items-center gap-1 font-medium">
+                  <ShieldCheck size={11} className="shrink-0" />
+                  <span>သင့်အကောင့်နှင့် Data များ လုံးဝ မပျောက်ပါ</span>
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAppUpdateState(null)}
+              className="p-1 text-slate-400 hover:text-white rounded-lg shrink-0"
+              title="ပိတ်မည်"
+            >
+              <X size={15} />
+            </button>
+          </div>
+
+          {appUpdateState.status === 'downloading' && (
+            <div className="mt-2.5 w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
+              <div
+                className="bg-blue-500 h-full transition-all duration-200"
+                style={{ width: `${Math.max(5, Math.min(100, appUpdateState.progress || 5))}%` }}
+              />
+            </div>
+          )}
+
+          {(appUpdateState.status === 'ready' || appUpdateState.status === 'permission_required') && (
+            <div className="mt-2.5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    (window as any).AndroidNativeAudio?.installDownloadedUpdate?.();
+                  } catch {}
+                }}
+                className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold shadow-sm transition active:scale-95"
+              >
+                အခု Update တပ်ဆင်မည်
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       {statusToast && (
         <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 text-white px-4 py-2 rounded-full text-xs font-semibold shadow-xl pointer-events-none animate-in fade-in duration-150">
           {statusToast}
@@ -1811,9 +1902,10 @@ export default function InboxPage() {
                     customer={activeConversation.customer}
                     conversation={activeConversation}
                     onUpdateCustomer={(updated) => {
+                      const convIdToUpdate = activeConversationId;
                       setConversations((prev) => {
                         const updatedList = prev.map((c) =>
-                          c.id === activeConversationId
+                          c.id === convIdToUpdate
                             ? {
                                 ...c,
                                 customer: { ...c.customer, ...updated },
@@ -1823,6 +1915,13 @@ export default function InboxPage() {
                         try { localStorage.setItem(convStorageKey, JSON.stringify(updatedList)); } catch {}
                         return updatedList;
                       });
+                      if (convIdToUpdate) {
+                        fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/update-customer`, {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ convId: convIdToUpdate, customer: updated }),
+                        }).catch(() => {});
+                      }
                     }}
                     onRequestContact={() => {
                       handleSendMessage(
@@ -1856,9 +1955,10 @@ export default function InboxPage() {
                         customer={activeConversation.customer}
                         conversation={activeConversation}
                         onUpdateCustomer={(updated) => {
+                          const convIdToUpdate = activeConversationId;
                           setConversations((prev) => {
                             const updatedList = prev.map((c) =>
-                              c.id === activeConversationId
+                              c.id === convIdToUpdate
                                 ? {
                                     ...c,
                                     customer: { ...c.customer, ...updated },
@@ -1868,6 +1968,13 @@ export default function InboxPage() {
                             try { localStorage.setItem(convStorageKey, JSON.stringify(updatedList)); } catch {}
                             return updatedList;
                           });
+                          if (convIdToUpdate) {
+                            fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/update-customer`, {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ convId: convIdToUpdate, customer: updated }),
+                            }).catch(() => {});
+                          }
                         }}
                         onRequestContact={() => {
                           handleSendMessage(

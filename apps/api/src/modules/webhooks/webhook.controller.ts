@@ -63,7 +63,7 @@ webhookRouter.post('/messenger', async (req: Request, res: Response) => {
  */
 webhookRouter.post('/telegram/:channelId', async (req: Request, res: Response, next) => {
   const { channelId } = req.params;
-  const reservedPaths = ['disconnect', 'pause', 'stop', 'send-message', 'bot-reply', 'takeover', 'resolve', 'reopen', 'delete-chat', 'status', 'chats', 'clear-chats', 'mark-read'];
+  const reservedPaths = ['disconnect', 'pause', 'stop', 'send-message', 'bot-reply', 'takeover', 'resolve', 'reopen', 'delete-chat', 'update-customer', 'status', 'chats', 'clear-chats', 'mark-read'];
   if (reservedPaths.includes(channelId)) {
     return next();
   }
@@ -391,6 +391,21 @@ webhookRouter.post('/telegram/delete-chat', async (req: Request, res: Response) 
     const target = convId || chatId;
     if (!target) return res.status(400).json({ error: 'chatId or convId is required' });
     const result = telegramPollingService.deleteConversation(target.toString());
+    return res.status(200).json(result);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * 8d. UPDATE CUSTOMER CRM INFO (Persisted across backend updates)
+ */
+webhookRouter.post('/telegram/update-customer', async (req: Request, res: Response) => {
+  try {
+    const { chatId, convId, customer } = req.body || {};
+    const target = convId || chatId;
+    if (!target) return res.status(400).json({ error: 'convId or chatId is required' });
+    const result = telegramPollingService.updateCustomerInfo(target.toString(), customer || {});
     return res.status(200).json(result);
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });

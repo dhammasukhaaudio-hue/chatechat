@@ -40,6 +40,8 @@ export function verifyPassword(plain: string, hash: string): boolean {
   return false;
 }
 
+const BASELINE_DEFAULT_UPDATED_AT = '2026-01-01T00:00:00.000Z';
+
 const DEFAULT_USERS: StoredUser[] = [
   // ================= SYSTEM USERS (Platform Core Team) =================
   {
@@ -55,7 +57,7 @@ const DEFAULT_USERS: StoredUser[] = [
     channels: ['MESSENGER', 'TELEGRAM', 'VIBER'],
     telegramUsername: '@michael_ceo',
     createdAt: new Date('2026-01-01').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
   {
     id: 'user_admin_root',
@@ -70,7 +72,7 @@ const DEFAULT_USERS: StoredUser[] = [
     channels: ['MESSENGER', 'TELEGRAM'],
     telegramUsername: '@chatechat_admin',
     createdAt: new Date('2026-01-01').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
   {
     id: 'user_susu_2',
@@ -84,7 +86,7 @@ const DEFAULT_USERS: StoredUser[] = [
     maxConcurrentChats: 10,
     channels: ['KBZPAY', 'WAVEPAY', 'AYAPAY'],
     createdAt: new Date('2026-01-15').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
   {
     id: 'user_agent_kyaw',
@@ -98,7 +100,7 @@ const DEFAULT_USERS: StoredUser[] = [
     maxConcurrentChats: 10,
     channels: ['MESSENGER', 'TELEGRAM'],
     createdAt: new Date('2026-02-01').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
   {
     id: 'user_agent_thiri',
@@ -112,7 +114,7 @@ const DEFAULT_USERS: StoredUser[] = [
     maxConcurrentChats: 10,
     channels: ['VIBER', 'TELEGRAM'],
     createdAt: new Date('2026-02-10').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
 
   // ================= APP USERS (Shop / Tenant Accounts) =================
@@ -131,7 +133,7 @@ const DEFAULT_USERS: StoredUser[] = [
     channels: ['TELEGRAM'],
     telegramUsername: '@mexes_bot',
     createdAt: new Date('2026-02-15').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
   {
     id: 'user_agent_yoon',
@@ -147,7 +149,7 @@ const DEFAULT_USERS: StoredUser[] = [
     maxConcurrentChats: 10,
     channels: ['TELEGRAM', 'VIBER'],
     createdAt: new Date('2026-03-01').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
   {
     id: 'user_yoon_helper_1',
@@ -163,7 +165,7 @@ const DEFAULT_USERS: StoredUser[] = [
     maxConcurrentChats: 10,
     channels: ['MESSENGER'],
     createdAt: new Date('2026-03-01').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
   {
     id: 'user_agent_saung',
@@ -179,7 +181,7 @@ const DEFAULT_USERS: StoredUser[] = [
     maxConcurrentChats: 10,
     channels: ['MESSENGER', 'TELEGRAM'],
     createdAt: new Date('2026-03-01').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
   {
     id: 'user_saung_helper_1',
@@ -195,7 +197,7 @@ const DEFAULT_USERS: StoredUser[] = [
     maxConcurrentChats: 10,
     channels: ['TELEGRAM'],
     createdAt: new Date('2026-03-01').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
   {
     id: 'user_1794981705178_434',
@@ -211,7 +213,7 @@ const DEFAULT_USERS: StoredUser[] = [
     maxConcurrentChats: 10,
     channels: ['MESSENGER', 'TELEGRAM'],
     createdAt: new Date('2026-03-01').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
   {
     id: 'user_nitoot',
@@ -228,7 +230,7 @@ const DEFAULT_USERS: StoredUser[] = [
     channels: ['TELEGRAM'],
     telegramUsername: '@nitoot_bot',
     createdAt: new Date('2026-11-20').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
   {
     id: 'user_toon',
@@ -245,12 +247,13 @@ const DEFAULT_USERS: StoredUser[] = [
     channels: ['TELEGRAM'],
     telegramUsername: '@toon_bot',
     createdAt: new Date('2026-11-20').toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
 ];
 
 class UserStoreService {
   private users: StoredUser[] = [];
+  private dbSynced = false;
 
   constructor() {
     this.init();
@@ -288,20 +291,20 @@ class UserStoreService {
 
     if (email === 'yoon@chatechat.com' || (email.includes('yoon') && !email.includes('helper') && !name.includes('helper'))) {
       u.role = 'SHOP_OWNER';
-      u.shopName = "Yoon's Fashion Shop";
-      u.organizationId = 'org_yoon';
+      u.shopName = u.shopName || "Yoon's Fashion Shop";
+      u.organizationId = u.organizationId || 'org_yoon';
     } else if (email === 'saung@chatechat.com' || (email.includes('saung') && !email.includes('helper') && !name.includes('helper'))) {
       u.role = 'SHOP_OWNER';
-      u.shopName = "Saung's Official Shop";
-      u.organizationId = 'org_saung';
+      u.shopName = u.shopName || "Saung's Official Shop";
+      u.organizationId = u.organizationId || 'org_saung';
     } else if (email === 'mexes@chatechat.com' || (email.includes('mexes') && !email.includes('helper') && !name.includes('helper'))) {
       u.role = 'SHOP_OWNER';
-      u.shopName = 'Mexes Official Shop';
-      u.organizationId = 'org_mexes';
+      u.shopName = u.shopName || 'Mexes Official Shop';
+      u.organizationId = u.organizationId || 'org_mexes';
     } else if (email.includes('lynn')) {
       u.role = 'HELPER';
-      u.shopName = 'Mexes Official Shop';
-      u.organizationId = 'org_mexes';
+      u.shopName = u.shopName || 'Mexes Official Shop';
+      u.organizationId = u.organizationId || 'org_mexes';
     } else if (name.includes('helper') || email.includes('helper') || u.role === 'HELPER') {
       u.role = 'HELPER';
     } else if (name.includes('assistant') || email.includes('assistant') || u.role === 'SHOP_ASSISTANT') {
@@ -368,15 +371,10 @@ class UserStoreService {
             this.users.push(this.normalizeUser(remoteUser));
             hasChanges = true;
           } else {
-            // Keep remote state (passwordHash, profile changes) if remote is newer or has updated fields
+            // Supabase is the authoritative persistent store across restarts/updates
             const local = this.users[localIndex];
-            if (
-              remoteUser.passwordHash !== local.passwordHash ||
-              (remoteUser.updatedAt && (!local.updatedAt || new Date(remoteUser.updatedAt) >= new Date(local.updatedAt)))
-            ) {
-              this.users[localIndex] = this.normalizeUser({ ...local, ...remoteUser });
-              hasChanges = true;
-            }
+            this.users[localIndex] = this.normalizeUser({ ...local, ...remoteUser });
+            hasChanges = true;
           }
         }
         if (hasChanges) {
@@ -384,11 +382,15 @@ class UserStoreService {
           this.saveToFile(false);
         }
       }
-      // Upsert latest combined list back to Supabase persistent store
-      await PersistentStore.set('users', this.users);
+      this.dbSynced = true;
+      // Upsert latest combined list back to Supabase persistent store (only when non-empty & after DB restore)
+      if (this.users.length > 0) {
+        await PersistentStore.set('users', this.users);
+      }
       // Sync into Prisma PostgreSQL users & organizations tables
       await this.syncToPrismaTables();
     } catch (err: any) {
+      this.dbSynced = true;
       console.warn('⚠️ [PERSISTENCE] Database user sync warning:', err?.message);
     }
   }
@@ -444,7 +446,7 @@ class UserStoreService {
     } catch (err) {
       console.error('❌ Failed to save users to file:', err);
     }
-    if (syncDb) {
+    if (syncDb && this.dbSynced && this.users.length > 0) {
       PersistentStore.set('users', this.users).catch(() => {});
       this.syncToPrismaTables().catch(() => {});
     }
