@@ -18,6 +18,9 @@ interface ConversationListProps {
   onDeleteConversation?: (id: string) => void;
   actionMenuConvId?: string | null;
   setActionMenuConvId?: (id: string | null) => void;
+  hasMore?: boolean;
+  isLoadingMore?: boolean;
+  onLoadMore?: () => void;
 }
 
 export const ConversationList: React.FC<ConversationListProps> = ({
@@ -35,6 +38,9 @@ export const ConversationList: React.FC<ConversationListProps> = ({
   onDeleteConversation,
   actionMenuConvId,
   setActionMenuConvId,
+  hasMore,
+  isLoadingMore,
+  onLoadMore,
 }) => {
   const [internalActionId, setInternalActionId] = useState<string | null>(null);
   const currentActionId = actionMenuConvId !== undefined ? actionMenuConvId : internalActionId;
@@ -326,6 +332,19 @@ export const ConversationList: React.FC<ConversationListProps> = ({
               </div>
             );
           })
+        )}
+
+        {hasMore && onLoadMore && (
+          <div className="p-3 text-center">
+            <button
+              type="button"
+              onClick={onLoadMore}
+              disabled={isLoadingMore}
+              className="w-full py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition disabled:opacity-50"
+            >
+              {isLoadingMore ? 'ဖတ်နေသည်...' : 'နောက်ထပ် Chat များ ထပ်ဖတ်မည်'}
+            </button>
+          </div>
         )}
       </div>
 

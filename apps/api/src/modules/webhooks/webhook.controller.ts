@@ -1,29 +1,36 @@
+import crypto from 'crypto';
 import { Request, Response, Router } from 'express';
 import { WebhookService } from './webhook.service';
 import { prisma } from '@chatechat/database';
 import { telegramPollingService } from './telegram-polling.service';
+import { AuthTokenPayload, isSystemAdmin, requireAuth, resolveAuthorizedOrgId } from '../auth/jwt.service';
+import { chatRepository } from '../chat/chat-repository.service';
+import { inferMessageTypeFromMime, MediaService } from '../media/media.service';
 
 export const webhookRouter = Router();
 
 /**
- * 1. FACEBOOK MESSENGER WEBHOOK
+ * 1. FACEBOOK MESSENGER WEBHOOK (Public platform endpoint with HMAC signature check)
  */
-// Verification challenge from Meta
 webhookRouter.get('/messenger', async (req: Request, res: Response) => {
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
 
   if (mode === 'subscribe') {
-    // Check if verify_token matches any active channel connection in our DB
-    const channel = await prisma.channelConnection.findFirst({
-      where: {
-        channelType: 'MESSENGER',
-        isActive: true,
-      },
-    });
+    const channel = await prisma.channelConnection
+      .findFirst({
+        where: {
+          channelType: 'MESSENGER',
+          isActive: true,
+        },
+      })
+      .catch(() => null);
 
-    const expectedToken = (channel?.credentials as any)?.verifyToken || process.env.FB_VERIFY_TOKEN || 'chatechat_verify_token';
+    const expectedToken =
+      (channel?.credentials as any)?.verifyToken ||
+      process.env.FB_VERIFY_TOKEN ||
+      'chatechat_verify_token';
 
     if (token === expectedToken) {
       console.log('✅ Facebook Webhook Verified Successfully');
@@ -34,15 +41,12 @@ webhookRouter.get('/messenger', async (req: Request, res: Response) => {
   return res.status(403).send('Verification failed');
 });
 
-// Incoming message events from Meta
 webhookRouter.post('/messenger', async (req: Request, res: Response) => {
-  // Acknowledge immediately to avoid Meta webhook retries
   res.status(200).send('EVENT_RECEIVED');
 
   try {
     const rawBody = (req as any).rawBody || JSON.stringify(req.body);
     const recipientId = req.body?.entry?.[0]?.messaging?.[0]?.recipient?.id;
-
     if (!recipientId) return;
 
     await WebhookService.processInboundWebhook(
@@ -59,110 +63,31 @@ webhookRouter.post('/messenger', async (req: Request, res: Response) => {
 });
 
 /**
- * 2. TELEGRAM BOT WEBHOOK (For Telegram setWebhook callbacks with numeric botId/channelId)
+ * 2. DIRECT TELEGRAM BOT CONNECTION & AGENT MANAGEMENT ROUTES (JWT PROTECTED)
+ * Placed BEFORE dynamic POST /telegram/:channelId webhook route!
  */
-webhookRouter.post('/telegram/:channelId', async (req: Request, res: Response, next) => {
-  const { channelId } = req.params;
-  const reservedPaths = ['disconnect', 'pause', 'stop', 'send-message', 'bot-reply', 'takeover', 'resolve', 'reopen', 'delete-chat', 'update-customer', 'status', 'chats', 'clear-chats', 'mark-read'];
-  if (reservedPaths.includes(channelId)) {
-    return next();
-  }
-
-  // Acknowledge immediately to Telegram
-  res.status(200).json({ ok: true });
-
-  try {
-    // Process immediately via telegramPollingService for Socket.IO dispatch & persistence
-    await telegramPollingService.processTelegramUpdate(req.body);
-
-    const rawBody = (req as any).rawBody || JSON.stringify(req.body);
-    await WebhookService.processInboundWebhook(
-      'TELEGRAM',
-      channelId,
-      req.headers,
-      rawBody,
-      req.body,
-      undefined
-    ).catch(() => {});
-  } catch (error: any) {
-    console.error(`❌ Error processing Telegram webhook for ${channelId}:`, error.message);
-  }
-});
-
-/**
- * 3. VIBER BOT / BUSINESS WEBHOOK
- */
-webhookRouter.post('/viber/:channelId', async (req: Request, res: Response) => {
-  const { channelId } = req.params;
-
-  // Handle Viber Webhook handshake event immediately
-  if (req.body?.event === 'webhook') {
-    console.log(`✅ Viber Webhook handshake verified for channel ${channelId}`);
-    return res.status(200).json({ status: 0, status_message: 'ok' });
-  }
-
-  // Acknowledge receipt
-  res.status(200).json({ status: 0 });
-
-  try {
-    const rawBody = (req as any).rawBody || JSON.stringify(req.body);
-    await WebhookService.processInboundWebhook(
-      'VIBER',
-      channelId,
-      req.headers,
-      rawBody,
-      req.body,
-      (req as any).socketEmitter
-    );
-  } catch (error: any) {
-    console.error(`❌ Error processing Viber webhook for ${channelId}:`, error.message);
-  }
-});
-
-/**
- * 4. TIKTOK DIRECT MESSAGE WEBHOOK
- */
-webhookRouter.post('/tiktok/:channelId', async (req: Request, res: Response) => {
-  res.status(200).json({ code: 0, message: 'success' });
-
-  const { channelId } = req.params;
-  try {
-    const rawBody = (req as any).rawBody || JSON.stringify(req.body);
-    await WebhookService.processInboundWebhook(
-      'TIKTOK',
-      channelId,
-      req.headers,
-      rawBody,
-      req.body,
-      (req as any).socketEmitter
-    );
-  } catch (error: any) {
-    console.error(`❌ Error processing TikTok webhook for ${channelId}:`, error.message);
-  }
-});
-
-/**
- * 5. DIRECT TELEGRAM BOT TOKEN CONNECTION, 24/7 POLLING OR WEBHOOK RELAY
- */
-webhookRouter.post('/connect/telegram', async (req: Request, res: Response) => {
+webhookRouter.post('/connect/telegram', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
   const {
-    organizationId = 'org_royal',
+    organizationId: reqOrg,
     assignAllAgents,
     forwardWebhookUrl,
     disableAutoReply,
     mode,
-  } = req.body;
-  const botToken = req.body.botToken || req.body.token;
+  } = req.body || {};
+  const organizationId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!organizationId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
 
+  const botToken = req.body?.botToken || req.body?.token;
   if (!botToken || typeof botToken !== 'string') {
     return res.status(400).json({ success: false, error: 'Telegram Bot Token ထည့်သွင်းရန် လိုအပ်ပါသည်' });
   }
 
-  // Clean token of any accidental quotes or whitespace
   const cleanToken = botToken.trim().replace(/^["']|["']$/g, '').trim();
 
   try {
-    // Start 24/7 Live Telegram Connection (Polling or Webhook Relay)
     const pollResult = await telegramPollingService.start(
       cleanToken,
       organizationId,
@@ -197,103 +122,256 @@ webhookRouter.post('/connect/telegram', async (req: Request, res: Response) => {
       forwardWebhookUrl: status.forwardWebhookUrl,
       disableAutoReply: status.disableAutoReply,
       assignAllAgents: !!assignAllAgents,
-      message: status.mode === 'WEBHOOK_RELAY'
-        ? `Telegram Bot (${botDisplayUsername}) အား Webhook Relay စနစ်ဖြင့် အောင်မြင်စွာ ချိတ်ဆက်ပြီးပါပြီ! (Forwarding: ${status.forwardWebhookUrl || 'ChateChat Gateway'})`
-        : `Telegram Bot (${botDisplayUsername}) အား ChateChat နှင့် ၂၄ နာရီ တိုက်ရိုက် စာပို့လက်ခံနိုင်ရန် အောင်မြင်စွာ ချိတ်ဆက်ပြီးပါပြီခင်ဗျာ!`,
+      message:
+        status.mode === 'WEBHOOK_RELAY'
+          ? `Telegram Bot (${botDisplayUsername}) အား Webhook Relay စနစ်ဖြင့် အောင်မြင်စွာ ချိတ်ဆက်ပြီးပါပြီ! (Forwarding: ${status.forwardWebhookUrl || 'ChateChat Gateway'})`
+          : `Telegram Bot (${botDisplayUsername}) အား ChateChat နှင့် ၂၄ နာရီ တိုက်ရိုက် စာပို့လက်ခံနိုင်ရန် အောင်မြင်စွာ ချိတ်ဆက်ပြီးပါပြီခင်ဗျာ!`,
     });
   } catch (err: any) {
     console.error('❌ Telegram connection error:', err);
     return res.status(500).json({
       success: false,
       error: err.message || 'Failed to connect Telegram Bot',
-      cause: err.cause?.message || err.cause?.code || String(err.cause),
     });
   }
 });
 
-/**
- * 6. TELEGRAM POLLING STATUS & DISCONNECT
- */
-webhookRouter.get('/telegram/status', (req: Request, res: Response) => {
-  const organizationId = (req.query.organizationId as string) || undefined;
+webhookRouter.get('/telegram/status', requireAuth, (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const organizationId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!organizationId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
   return res.json({ success: true, ...telegramPollingService.getStatus(organizationId) });
 });
 
-webhookRouter.get('/telegram/chats', (req: Request, res: Response) => {
-  const organizationId = (req.query.organizationId as string) || undefined;
-  return res.json({ success: true, chats: telegramPollingService.getSavedChats(organizationId) });
+webhookRouter.get('/telegram/chats', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const organizationId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!organizationId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
+  try {
+    const dbChats = await chatRepository.getLegacyChatsMap(organizationId, 50, 30);
+    return res.json({ success: true, chats: dbChats });
+  } catch {
+    return res.json({ success: true, chats: telegramPollingService.getSavedChats(organizationId) });
+  }
 });
 
-webhookRouter.post('/telegram/disconnect', (req: Request, res: Response) => {
-  const organizationId = (req.body?.organizationId || req.query.organizationId as string) || undefined;
+webhookRouter.post(['/telegram/disconnect', '/telegram/pause', '/telegram/stop'], requireAuth, (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const reqOrg = (req.body?.organizationId || req.query.organizationId as string) || undefined;
+  const organizationId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!organizationId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
   telegramPollingService.stop(organizationId);
   return res.json({ success: true, message: 'Telegram Bot polling disconnected and paused' });
 });
 
-webhookRouter.post('/telegram/pause', (req: Request, res: Response) => {
-  const organizationId = (req.body?.organizationId || req.query.organizationId as string) || undefined;
-  telegramPollingService.stop(organizationId);
-  return res.json({ success: true, message: 'Telegram Bot paused' });
-});
-
-webhookRouter.post('/telegram/stop', (req: Request, res: Response) => {
-  const organizationId = (req.body?.organizationId || req.query.organizationId as string) || undefined;
-  telegramPollingService.stop(organizationId);
-  return res.json({ success: true, message: 'Telegram Bot stopped' });
-});
-
-webhookRouter.post('/telegram/send-message', async (req: Request, res: Response) => {
-  const { chatId, text, agentName, clientMessageId } = req.body;
+webhookRouter.post('/telegram/send-message', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { chatId, text, agentName, clientMessageId, organizationId: reqOrg } = req.body || {};
+  const authorizedOrg = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!authorizedOrg) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
   if (!chatId || !text) {
     return res.status(400).json({ success: false, error: 'chatId and text are required' });
   }
-  const result = await telegramPollingService.sendMessage(chatId.toString(), text, agentName, undefined, clientMessageId);
+
+  const result = await telegramPollingService.sendMessage(
+    chatId.toString(),
+    text,
+    agentName || authUser.name,
+    undefined,
+    clientMessageId,
+    authorizedOrg
+  );
   return res.json(result);
 });
 
-/**
- * 6. RECORD EXTERNAL AI BOT REPLIES (So external AI chats are 100% visible in ChateChat)
- */
-webhookRouter.post('/telegram/bot-reply', (req: Request, res: Response) => {
-  const { chatId, text, botName = 'AI Bot', organizationId } = req.body;
-  if (!chatId || !text) {
-    return res.status(400).json({ success: false, error: 'chatId and text are required' });
+webhookRouter.post('/telegram/send-media', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { chatId, mediaId, caption, agentName, clientMessageId, organizationId: reqOrg } = req.body || {};
+  const authorizedOrg = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!authorizedOrg) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
   }
-  const result = telegramPollingService.recordBotReply(chatId.toString(), text, botName, organizationId);
-  return res.json(result);
-});
+  if (!chatId || !mediaId) {
+    return res.status(400).json({ success: false, error: 'chatId and mediaId are required' });
+  }
 
-/**
- * 6. OPEN INBOUND TELEGRAM UPDATE (For external bots that run their own polling/server)
- */
-webhookRouter.post('/inbound/telegram', async (req: Request, res: Response) => {
   try {
-    const { organizationId, update } = req.body;
-    const payload = update || req.body;
-    await telegramPollingService.processTelegramUpdate(payload, organizationId);
-    return res.status(200).json({ success: true, message: 'Telegram update ingested into ChateChat successfully' });
+    const asset = await MediaService.getById(String(mediaId));
+    if (!asset) {
+      return res.status(404).json({ success: false, error: 'Media asset not found' });
+    }
+    if (!isSystemAdmin(authUser) && asset.organizationId !== authorizedOrg) {
+      return res.status(403).json({ success: false, error: 'Forbidden media access' });
+    }
+    const buffer = await MediaService.downloadAssetBytes(asset);
+    if (!buffer) {
+      return res.status(404).json({ success: false, error: 'Media content unavailable' });
+    }
+
+    const result = await telegramPollingService.sendMediaMessage(
+      chatId.toString(),
+      {
+        mediaId: asset.id,
+        messageType: inferMessageTypeFromMime(asset.mimeType),
+        filename: asset.filename,
+        mimeType: asset.mimeType,
+        buffer,
+        caption,
+      },
+      agentName || authUser.name,
+      clientMessageId,
+      authorizedOrg
+    );
+    return res.status(result.success ? 200 : 500).json(result);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to dispatch media' });
+  }
+});
+
+webhookRouter.post('/telegram/takeover', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  try {
+    const { chatId, agentName, organizationId: reqOrg } = req.body || {};
+    const authorizedOrg = resolveAuthorizedOrgId(authUser, reqOrg);
+    if (!authorizedOrg) return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+    if (!chatId) return res.status(400).json({ error: 'chatId is required' });
+    await telegramPollingService.setHandoverStatus(
+      chatId.toString(),
+      'TRANSFERRED_TO_AGENT',
+      agentName || authUser.name,
+      false,
+      authorizedOrg
+    );
+    return res.status(200).json({ success: true, handoverStatus: 'TRANSFERRED_TO_AGENT' });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-/**
- * 6. SIMULATE INBOUND MESSAGE DIRECTLY TO SOCKET.IO CLIENTS
- */
-webhookRouter.post('/simulate-inbound', async (req: Request, res: Response) => {
+webhookRouter.post('/telegram/resolve', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  try {
+    const { chatId, convId, markResolved, isAutoHandback, organizationId: reqOrg } = req.body || {};
+    const authorizedOrg = resolveAuthorizedOrgId(authUser, reqOrg);
+    if (!authorizedOrg) return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+
+    const target = convId || chatId;
+    if (!target) return res.status(400).json({ error: 'chatId or convId is required' });
+
+    if (isAutoHandback === true || markResolved === false) {
+      const cleanChatId = (chatId || convId.toString().replace(/^conv_tg_/, '')).toString();
+      await telegramPollingService.setHandoverStatus(cleanChatId, 'BOT_HANDLING', undefined, true, authorizedOrg);
+      return res.status(200).json({ success: true, handoverStatus: 'BOT_HANDLING' });
+    }
+
+    const result = await telegramPollingService.resolveConversation(target.toString(), authorizedOrg);
+    return res.status(200).json({ handoverStatus: 'BOT_HANDLING', ...result });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+webhookRouter.post('/telegram/reopen', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  try {
+    const { chatId, convId, organizationId: reqOrg } = req.body || {};
+    const authorizedOrg = resolveAuthorizedOrgId(authUser, reqOrg);
+    if (!authorizedOrg) return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+    const target = convId || chatId;
+    if (!target) return res.status(400).json({ error: 'chatId or convId is required' });
+    const result = await telegramPollingService.reopenConversation(target.toString(), authorizedOrg);
+    return res.status(200).json(result);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+webhookRouter.post('/telegram/delete-chat', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  try {
+    const { chatId, convId, organizationId: reqOrg } = req.body || {};
+    const authorizedOrg = resolveAuthorizedOrgId(authUser, reqOrg);
+    if (!authorizedOrg) return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+    const target = convId || chatId;
+    if (!target) return res.status(400).json({ error: 'chatId or convId is required' });
+    const result = await telegramPollingService.deleteConversation(target.toString(), authorizedOrg);
+    return res.status(200).json(result);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+webhookRouter.post('/telegram/update-customer', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  try {
+    const { chatId, convId, customer, organizationId: reqOrg } = req.body || {};
+    const authorizedOrg = resolveAuthorizedOrgId(authUser, reqOrg);
+    if (!authorizedOrg) return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+    const target = convId || chatId;
+    if (!target) return res.status(400).json({ error: 'convId or chatId is required' });
+    const result = await telegramPollingService.updateCustomerInfo(target.toString(), customer || {}, authorizedOrg);
+    return res.status(200).json(result);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+webhookRouter.post('/telegram/clear-chats', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  try {
+    const { organizationId: reqOrg } = req.body || {};
+    const authorizedOrg = resolveAuthorizedOrgId(authUser, reqOrg);
+    if (!authorizedOrg) return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+    await telegramPollingService.clearChats(authorizedOrg);
+    return res.status(200).json({ success: true, message: 'All chat history cleared successfully' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+webhookRouter.post('/telegram/mark-read', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  try {
+    const { convId, chatId, organizationId: reqOrg } = req.body || {};
+    const authorizedOrg = resolveAuthorizedOrgId(authUser, reqOrg);
+    if (!authorizedOrg) return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+    const target = convId || chatId;
+    if (!target) return res.status(400).json({ error: 'convId or chatId is required' });
+    await telegramPollingService.markAsRead(target.toString(), authorizedOrg);
+    return res.status(200).json({ success: true });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+webhookRouter.post('/simulate-inbound', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
   const {
     channelType = 'TELEGRAM',
-    botName = '@MyBot',
     customerName = 'ကိုကျော်စွာ (Telegram Customer)',
     text = 'မင်္ဂလာပါ Telegram မှ စာတိုစမ်းသပ်ချက် ပို့လိုက်ပါသည်',
-    organizationId = 'org_royal',
-  } = req.body;
+    organizationId: reqOrg,
+  } = req.body || {};
+  const organizationId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!organizationId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
   const convId = `conv_inbound_${Date.now()}`;
   const custId = `cust_inbound_${Date.now()}`;
   const nowIso = new Date().toISOString();
 
   if ((req as any).socketEmitter) {
-    (req as any).socketEmitter('INCOMING_MESSAGE', `org:${organizationId}`, {
+    (req as any).socketEmitter('chat:incoming_message', `org:${organizationId.toLowerCase()}`, {
       conversation: {
         id: convId,
         organizationId,
@@ -332,119 +410,28 @@ webhookRouter.post('/simulate-inbound', async (req: Request, res: Response) => {
 });
 
 /**
- * 7. AGENT TAKEOVER (Pause/Silence external AI Bot)
+ * External bot ingestion endpoints (for bots running their own relay/gateway)
  */
-webhookRouter.post('/telegram/takeover', async (req: Request, res: Response) => {
+webhookRouter.post('/telegram/bot-reply', async (req: Request, res: Response) => {
+  const { chatId, text, botName = 'AI Bot', organizationId } = req.body || {};
+  if (!chatId || !text) {
+    return res.status(400).json({ success: false, error: 'chatId and text are required' });
+  }
+  const result = await telegramPollingService.recordBotReply(chatId.toString(), text, botName, organizationId);
+  return res.json(result);
+});
+
+webhookRouter.post('/inbound/telegram', async (req: Request, res: Response) => {
   try {
-    const { chatId, agentName } = req.body;
-    if (!chatId) return res.status(400).json({ error: 'chatId is required' });
-    await telegramPollingService.setHandoverStatus(chatId, 'TRANSFERRED_TO_AGENT', agentName);
-    return res.status(200).json({ success: true, handoverStatus: 'TRANSFERRED_TO_AGENT' });
+    const { organizationId, update } = req.body || {};
+    const payload = update || req.body;
+    await telegramPollingService.processTelegramUpdate(payload, organizationId);
+    return res.status(200).json({ success: true, message: 'Telegram update ingested into ChateChat successfully' });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-/**
- * 8. AGENT RESOLVE (Mark conversation as Done / Resolved OR auto-handback to Bot)
- */
-webhookRouter.post('/telegram/resolve', async (req: Request, res: Response) => {
-  try {
-    const { chatId, convId, markResolved, isAutoHandback } = req.body || {};
-    const target = convId || chatId;
-    if (!target) return res.status(400).json({ error: 'chatId or convId is required' });
-
-    if (isAutoHandback === true || markResolved === false) {
-      const cleanChatId = (chatId || convId.toString().replace(/^conv_tg_/, '')).toString();
-      await telegramPollingService.setHandoverStatus(cleanChatId, 'BOT_HANDLING', undefined, true);
-      return res.status(200).json({ success: true, handoverStatus: 'BOT_HANDLING' });
-    }
-
-    const result = telegramPollingService.resolveConversation(target.toString());
-    return res.status(200).json({ handoverStatus: 'BOT_HANDLING', ...result });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-/**
- * 8b. REOPEN RESOLVED CONVERSATION BACK TO ALL CHAT
- */
-webhookRouter.post('/telegram/reopen', async (req: Request, res: Response) => {
-  try {
-    const { chatId, convId } = req.body || {};
-    const target = convId || chatId;
-    if (!target) return res.status(400).json({ error: 'chatId or convId is required' });
-    const result = telegramPollingService.reopenConversation(target.toString());
-    return res.status(200).json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-/**
- * 8c. DELETE SINGLE TELEGRAM CONVERSATION
- */
-webhookRouter.post('/telegram/delete-chat', async (req: Request, res: Response) => {
-  try {
-    const { chatId, convId } = req.body || {};
-    const target = convId || chatId;
-    if (!target) return res.status(400).json({ error: 'chatId or convId is required' });
-    const result = telegramPollingService.deleteConversation(target.toString());
-    return res.status(200).json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-/**
- * 8d. UPDATE CUSTOMER CRM INFO (Persisted across backend updates)
- */
-webhookRouter.post('/telegram/update-customer', async (req: Request, res: Response) => {
-  try {
-    const { chatId, convId, customer } = req.body || {};
-    const target = convId || chatId;
-    if (!target) return res.status(400).json({ error: 'convId or chatId is required' });
-    const result = telegramPollingService.updateCustomerInfo(target.toString(), customer || {});
-    return res.status(200).json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-/**
- * 9. CLEAR TELEGRAM CHAT HISTORY
- */
-webhookRouter.post('/telegram/clear-chats', async (req: Request, res: Response) => {
-  try {
-    const { organizationId } = req.body || {};
-    telegramPollingService.clearChats(organizationId || 'all');
-    return res.status(200).json({ success: true, message: 'All chat history cleared successfully' });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-/**
- * 10. MARK TELEGRAM CONVERSATION AS READ
- */
-webhookRouter.post('/telegram/mark-read', async (req: Request, res: Response) => {
-  try {
-    const { convId, chatId } = req.body || {};
-    const target = convId || chatId;
-    if (!target) return res.status(400).json({ error: 'convId or chatId is required' });
-    telegramPollingService.markAsRead(target.toString());
-    return res.status(200).json({ success: true });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-/**
- * 11. TELEGRAM API PROXY / GATEWAY FOR EXTERNAL BOT SERVERS
- * Allows external bots (like salone4d) to send outbound messages through ChateChat
- * and simultaneously record them in ChateChat conversation history!
- */
 webhookRouter.post(['/telegram-proxy/bot:token/sendMessage', '/telegram/proxy/sendMessage'], async (req: Request, res: Response) => {
   try {
     const chat_id = req.body?.chat_id || req.body?.chatId;
@@ -460,5 +447,102 @@ webhookRouter.post(['/telegram-proxy/bot:token/sendMessage', '/telegram/proxy/se
     return res.status(result.success ? 200 : 500).json({ ok: result.success, result });
   } catch (err: any) {
     return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+/**
+ * 3. TELEGRAM BOT WEBHOOK (Public callback from Telegram servers)
+ */
+webhookRouter.post('/telegram/:channelId', async (req: Request, res: Response) => {
+  const { channelId } = req.params;
+
+  // Verify Telegram secret_token header when configured on ChannelConnection
+  try {
+    const channel = await prisma.channelConnection
+      .findFirst({
+        where: {
+          channelType: 'TELEGRAM',
+          OR: [{ id: channelId }, { identifier: channelId }],
+        },
+        select: { webhookSecret: true, organizationId: true },
+      })
+      .catch(() => null);
+
+    if (channel?.webhookSecret) {
+      const provided = (req.headers['x-telegram-bot-api-secret-token'] || '').toString();
+      const a = Buffer.from(provided, 'utf8');
+      const b = Buffer.from(channel.webhookSecret, 'utf8');
+      if (!provided || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return res.status(403).json({ ok: false, error: 'Invalid Telegram webhook secret token' });
+      }
+    }
+  } catch {}
+
+  res.status(200).json({ ok: true });
+
+  try {
+    await telegramPollingService.processTelegramUpdate(req.body);
+
+    const rawBody = (req as any).rawBody || JSON.stringify(req.body);
+    await WebhookService.processInboundWebhook(
+      'TELEGRAM',
+      channelId,
+      req.headers,
+      rawBody,
+      req.body,
+      undefined
+    ).catch(() => {});
+  } catch (error: any) {
+    console.error(`❌ Error processing Telegram webhook for ${channelId}:`, error.message);
+  }
+});
+
+/**
+ * 4. VIBER BOT / BUSINESS WEBHOOK
+ */
+webhookRouter.post('/viber/:channelId', async (req: Request, res: Response) => {
+  const { channelId } = req.params;
+
+  if (req.body?.event === 'webhook') {
+    console.log(`✅ Viber Webhook handshake verified for channel ${channelId}`);
+    return res.status(200).json({ status: 0, status_message: 'ok' });
+  }
+
+  res.status(200).json({ status: 0 });
+
+  try {
+    const rawBody = (req as any).rawBody || JSON.stringify(req.body);
+    await WebhookService.processInboundWebhook(
+      'VIBER',
+      channelId,
+      req.headers,
+      rawBody,
+      req.body,
+      (req as any).socketEmitter
+    );
+  } catch (error: any) {
+    console.error(`❌ Error processing Viber webhook for ${channelId}:`, error.message);
+  }
+});
+
+/**
+ * 5. TIKTOK DIRECT MESSAGE WEBHOOK
+ */
+webhookRouter.post('/tiktok/:channelId', async (req: Request, res: Response) => {
+  res.status(200).json({ code: 0, message: 'success' });
+
+  const { channelId } = req.params;
+  try {
+    const rawBody = (req as any).rawBody || JSON.stringify(req.body);
+    await WebhookService.processInboundWebhook(
+      'TIKTOK',
+      channelId,
+      req.headers,
+      rawBody,
+      req.body,
+      (req as any).socketEmitter
+    );
+  } catch (error: any) {
+    console.error(`❌ Error processing TikTok webhook for ${channelId}:`, error.message);
   }
 });

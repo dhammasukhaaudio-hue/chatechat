@@ -1,14 +1,16 @@
-import React, { useState } from 'react';
-import { Bot, Zap, Save, Play, UserCheck, Shield, Sparkles } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Bot, Zap, Save, Play, UserCheck, Shield, Sparkles, CheckCircle } from 'lucide-react';
 import { getApiBaseUrl } from '../lib/api-config';
+import { authFetch } from '../lib/auth-fetch';
 
 interface AiBotViewProps {
   lang: 'my' | 'en';
+  organizationId?: string;
 }
 
-export const AiBotView: React.FC<AiBotViewProps> = ({ lang }) => {
+export const AiBotView: React.FC<AiBotViewProps> = ({ lang, organizationId = 'org_royal' }) => {
   const isMy = lang === 'my';
-  const [isEnabled, setIsEnabled] = useState(true);
+  const [isEnabled, setIsEnabled] = useState(false);
   const [model, setModel] = useState('gemini-2.5-flash');
   const [temperature, setTemperature] = useState(0.2);
   const [systemPrompt, setSystemPrompt] = useState(
@@ -38,6 +40,84 @@ export const AiBotView: React.FC<AiBotViewProps> = ({ lang }) => {
   const [testOutput, setTestOutput] = useState<string | null>(null);
   const [testIntent, setTestIntent] = useState<string | null>(null);
   const [isTesting, setIsTesting] = useState(false);
+  const [isSavingConfig, setIsSavingConfig] = useState(false);
+  const [saveBanner, setSaveBanner] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    authFetch(`${getApiBaseUrl()}/api/v1/ai/config?organizationId=${encodeURIComponent(organizationId)}`)
+      .then((r) => r.json())
+      .then((json) => {
+        if (cancelled || !json?.success || !json.data) return;
+        const { aiConfig, ecommerceConfig } = json.data;
+        if (aiConfig) {
+          setIsEnabled(!!aiConfig.isEnabled);
+          if (aiConfig.model) setModel(aiConfig.model);
+          if (aiConfig.systemPrompt) setSystemPrompt(aiConfig.systemPrompt);
+          if (typeof aiConfig.temperature === 'number') setTemperature(aiConfig.temperature);
+          if (Array.isArray(aiConfig.handoverKeywords) && aiConfig.handoverKeywords.length > 0) {
+            setKeywords(aiConfig.handoverKeywords);
+          }
+        }
+        if (ecommerceConfig) {
+          const banks = ecommerceConfig.bankAccounts || {};
+          if (banks.kpay) setKpayNumber(banks.kpay);
+          if (banks.wave) setWaveNumber(banks.wave);
+          if (banks.aya) setAyaNumber(banks.aya);
+          const deli = ecommerceConfig.deliveryRates || {};
+          if (deli.yangon) setYgnDeli(deli.yangon);
+          if (deli.mandalay) setMdyDeli(deli.mandalay);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [organizationId]);
+
+  const handleSaveAiConfig = async (overrideEnabled?: boolean) => {
+    setIsSavingConfig(true);
+    setSaveBanner(null);
+    const nextEnabled = overrideEnabled !== undefined ? overrideEnabled : isEnabled;
+    try {
+      const [resCfg, resKnow] = await Promise.all([
+        authFetch(`${getApiBaseUrl()}/api/v1/ai/config`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            organizationId,
+            isEnabled: nextEnabled,
+            model,
+            systemPrompt,
+            temperature,
+            handoverKeywords: keywords,
+          }),
+        }),
+        authFetch(`${getApiBaseUrl()}/api/v1/ai/knowledge`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            organizationId,
+            bankAccounts: {
+              kpay: kpayNumber,
+              wave: waveNumber,
+              aya: ayaNumber,
+            },
+            deliveryRates: {
+              yangon: ygnDeli,
+              mandalay: mdyDeli,
+            },
+          }),
+        }),
+      ]);
+
+      if (resCfg.ok && resKnow.ok) {
+        setSaveBanner(isMy ? 'AI Bot ဆက်တင်များ အောင်မြင်စွာ သိမ်းဆည်းပြီးပါပြီ' : 'AI Bot settings saved');
+        setTimeout(() => setSaveBanner(null), 3000);
+      }
+    } catch {}
+    setIsSavingConfig(false);
+  };
 
   const handleAddKeyword = () => {
     if (newKeyword.trim() && !keywords.includes(newKeyword.trim())) {
@@ -55,7 +135,7 @@ export const AiBotView: React.FC<AiBotViewProps> = ({ lang }) => {
     setIsTesting(true);
 
     try {
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/ai/test-reply`, {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/ai/test-reply`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -158,7 +238,11 @@ export const AiBotView: React.FC<AiBotViewProps> = ({ lang }) => {
               {isEnabled ? (isMy ? 'AI ဖွင့်ထားသည်' : 'AI Active') : isMy ? 'AI ပိတ်ထားသည်' : 'AI Disabled'}
             </span>
             <button
-              onClick={() => setIsEnabled(!isEnabled)}
+              onClick={() => {
+                const next = !isEnabled;
+                setIsEnabled(next);
+                handleSaveAiConfig(next);
+              }}
               className={`w-12 h-6 rounded-full transition-colors relative p-1 ${
                 isEnabled ? 'bg-blue-600' : 'bg-slate-300'
               }`}
@@ -169,8 +253,24 @@ export const AiBotView: React.FC<AiBotViewProps> = ({ lang }) => {
                 }`}
               />
             </button>
+            <button
+              type="button"
+              onClick={() => handleSaveAiConfig()}
+              disabled={isSavingConfig}
+              className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm disabled:opacity-50 transition"
+            >
+              <Save size={14} />
+              <span>{isSavingConfig ? (isMy ? 'သိမ်းနေသည်...' : 'Saving...') : isMy ? 'သိမ်းဆည်းမည်' : 'Save Settings'}</span>
+            </button>
           </div>
         </div>
+
+        {saveBanner && (
+          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2">
+            <CheckCircle size={15} className="text-emerald-600" />
+            <span>{saveBanner}</span>
+          </div>
+        )}
 
         {/* 2-Column Grid */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

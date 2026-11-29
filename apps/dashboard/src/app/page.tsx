@@ -13,9 +13,10 @@ import { LoginView } from '../components/LoginView';
 import { ProfileModal } from '../components/ProfileModal';
 import { ChateChatLogo } from '../components/ChateChatLogo';
 import { useSocket } from '../hooks/useSocket';
-import { Conversation, Message, CannedResponse, ChannelQuotaDetails, ChannelType, ConversationStatus, HandoverStatus } from '../types';
+import { Conversation, Message, CannedResponse, ChannelQuotaDetails, ChannelType, ConversationStatus, HandoverStatus, Customer } from '../types';
 import { Language } from '../lib/translations';
 import { getApiBaseUrl } from '../lib/api-config';
+import { authFetch, clearAuthToken, getAuthToken, isJwtFormat } from '../lib/auth-fetch';
 import {
   Menu,
   Zap,
@@ -506,7 +507,7 @@ export default function InboxPage() {
     };
   }, []);
 
-  // Authentication State for Frontend (:3000)
+  // Authentication State for Frontend
   const [currentUser, setCurrentUser] = useState<{
     id?: string;
     name?: string;
@@ -516,6 +517,9 @@ export default function InboxPage() {
     organizationName?: string;
     teamCode?: string;
   } | null>(null);
+  const [authToken, setAuthTokenState] = useState<string>('');
+  const [reauthNotice, setReauthNotice] = useState<string | null>(null);
+  const [prefillIdentifier, setPrefillIdentifier] = useState<string>('');
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [authLoaded, setAuthLoaded] = useState<boolean>(false);
 
@@ -530,13 +534,47 @@ export default function InboxPage() {
   const readStorageKey = `chatechat_read_chats_${orgId}`;
   const readChatIdsRef = useRef<Set<string>>(new Set());
 
-  // Register and start native Android 24/7 background sync & lock screen notifications
+  // Pagination & CRM State
+  const [convNextCursor, setConvNextCursor] = useState<string | null>(null);
+  const [hasMoreConvs, setHasMoreConvs] = useState<boolean>(false);
+  const [isLoadingMoreConvs, setIsLoadingMoreConvs] = useState<boolean>(false);
+  const [msgCursorByConv, setMsgCursorByConv] = useState<Record<string, string | null>>({});
+  const [msgHasMoreByConv, setMsgHasMoreByConv] = useState<Record<string, boolean>>({});
+  const [isLoadingOlderMsgs, setIsLoadingOlderMsgs] = useState<boolean>(false);
+  const [crmCustomers, setCrmCustomers] = useState<Customer[]>([]);
+
+  // Register and start native Android 24/7 background sync & FCM registration
   useEffect(() => {
+    if (!isAuthenticated || !authToken) return;
     if (typeof window !== 'undefined' && (window as any).AndroidNativeAudio?.startBackgroundSync) {
       try {
-        (window as any).AndroidNativeAudio.startBackgroundSync(getApiBaseUrl(), orgId);
-      } catch {}
+        (window as any).AndroidNativeAudio.startBackgroundSync(getApiBaseUrl(), orgId, authToken);
+      } catch {
+        try {
+          (window as any).AndroidNativeAudio.startBackgroundSync(getApiBaseUrl(), orgId);
+        } catch {}
+      }
     }
+  }, [orgId, authToken, isAuthenticated]);
+
+  // Listen for native Android FCM Token bridge callbacks
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    (window as any).__chatechatOnFcmToken = (fcmToken: string) => {
+      if (!fcmToken || !getAuthToken()) return;
+      authFetch(`${getApiBaseUrl()}/api/v1/push/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: fcmToken,
+          platform: 'ANDROID',
+          organizationId: orgId,
+        }),
+      }).catch(() => {});
+    };
+    return () => {
+      delete (window as any).__chatechatOnFcmToken;
+    };
   }, [orgId]);
 
   useEffect(() => {
@@ -553,49 +591,52 @@ export default function InboxPage() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [messages, setMessages] = useState<Record<string, Message[]>>({});
 
-  // Load Session on Mount & Listen for Updates
+  // Load Session & JWT Token on Mount + Listen for 401 unauthorized events
   useEffect(() => {
     const loadSession = () => {
       try {
+        // Remove any legacy raw Telegram bot tokens from localStorage
+        const keysToClean: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith('chatechat_telegram_token')) keysToClean.push(k);
+        }
+        keysToClean.forEach((k) => localStorage.removeItem(k));
+      } catch {}
+
+      try {
         const saved = localStorage.getItem('chatechat_agent_session');
+        const token = getAuthToken();
         if (saved) {
           const user = JSON.parse(saved);
-          // Backwards compatibility: ensure organizationId and teamCode exist
           if (!user.organizationId) {
-            if (user.name?.toLowerCase().includes('royal') || user.name?.toLowerCase() === 'mexes' || user.email?.includes('michael')) {
-              user.organizationId = 'org_royal';
-              user.organizationName = 'ChateChat Official (Mexes Shop)';
-              user.teamCode = 'CHATE-101';
-            } else if (user.name?.toLowerCase() === 'lynn') {
-              user.organizationId = 'org_lynn';
-              user.organizationName = "Lynn's Private Shop";
-              user.teamCode = 'LYNN-202';
-            } else {
-              user.organizationId = `org_${(user.name || 'user').toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
-              user.organizationName = `${user.name || 'User'}'s Shop`;
-              user.teamCode = `${(user.name || 'USER').toUpperCase().slice(0, 4)}-101`;
-            }
+            user.organizationId = `org_${(user.name || 'user').toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
+            user.organizationName = user.organizationName || `${user.name || 'User'}'s Shop`;
           }
 
-          // Auto-heal if old template preset 'Aung Min Store' was retained
-          if (user.organizationName === 'Aung Min Store' || (user.organizationName === 'Royal Fashion Myanmar' && user.name?.toLowerCase() !== 'admin')) {
-            try {
-              const savedBiz = localStorage.getItem('chatechat_biz_' + user.organizationId);
-              if (savedBiz) {
-                const b = JSON.parse(savedBiz);
-                if (b.name) user.organizationName = b.name;
-              } else {
-                user.organizationName = `${user.name || 'My'} Shop`;
-              }
-              localStorage.setItem('chatechat_agent_session', JSON.stringify(user));
-            } catch {}
+          if (!isJwtFormat(token)) {
+            // Preserve all local caches, ask user cleanly to log in once for new JWT security
+            setPrefillIdentifier(user.email || user.name || '');
+            setReauthNotice(
+              'လုံခြုံရေး အဆင့်မြှင့်တင်ထားသဖြင့် တစ်ကြိမ်သာ ပြန်လည် Login ဝင်ပေးပါ — သင့်အကောင့်နှင့် Chat Data များ လုံးဝမပျောက်ပါ'
+            );
+            setCurrentUser(null);
+            setAuthTokenState('');
+            setIsAuthenticated(false);
+            return;
           }
 
           setCurrentUser(user);
+          setAuthTokenState(token);
+          setReauthNotice(null);
           setIsAuthenticated(true);
+        } else {
+          setCurrentUser(null);
+          setAuthTokenState('');
+          setIsAuthenticated(false);
         }
-      } catch (e) {
-        // ignore
+      } catch {
+        setIsAuthenticated(false);
       } finally {
         setAuthLoaded(true);
       }
@@ -603,393 +644,288 @@ export default function InboxPage() {
 
     loadSession();
 
-    const handleStorage = () => loadSession();
-    window.addEventListener('storage', handleStorage);
-    return () => window.removeEventListener('storage', handleStorage);
+    const handleUnauthorized = () => {
+      try {
+        const saved = localStorage.getItem('chatechat_agent_session');
+        if (saved) {
+          const u = JSON.parse(saved);
+          setPrefillIdentifier(u?.email || u?.name || '');
+        }
+      } catch {}
+      setReauthNotice(
+        'Session သက်တမ်းကုန်ဆုံးသွားပါသဖြင့် ပြန်လည် Login ဝင်ပေးပါ — သင့် Chat Data များ လုံးဝမပျောက်ပါ'
+      );
+      setAuthTokenState('');
+      setIsAuthenticated(false);
+    };
+
+    window.addEventListener('storage', loadSession);
+    window.addEventListener('chatechat:unauthorized', handleUnauthorized);
+    return () => {
+      window.removeEventListener('storage', loadSession);
+      window.removeEventListener('chatechat:unauthorized', handleUnauthorized);
+    };
   }, []);
 
-  // Hydrate conversations and ensure connected bot threads appear
+  const fetchCustomers = async () => {
+    if (!getAuthToken()) return;
+    try {
+      const res = await authFetch(
+        `${getApiBaseUrl()}/api/v1/chat/customers?organizationId=${encodeURIComponent(orgId)}`
+      );
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.data)) {
+        setCrmCustomers(data.data);
+      }
+    } catch {}
+  };
+
+  const fetchQuotaDetails = async () => {
+    if (!getAuthToken()) return;
+    try {
+      const res = await authFetch(
+        `${getApiBaseUrl()}/api/v1/chat/channels/quota?organizationId=${encodeURIComponent(orgId)}`
+      );
+      const json = await res.json();
+      if (json?.success && json.data) {
+        setQuotaDetails(json.data);
+        if (typeof json.data.activeChannelsCount === 'number') {
+          setActiveChannelsCount(json.data.activeChannelsCount);
+        }
+      }
+    } catch {}
+  };
+
+  const fetchConversations = async (cursor?: string) => {
+    if (!getAuthToken()) return;
+    if (cursor) setIsLoadingMoreConvs(true);
+    try {
+      const url = `${getApiBaseUrl()}/api/v1/chat/conversations?organizationId=${encodeURIComponent(
+        orgId
+      )}&filter=including_resolved&limit=30${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+      const res = await authFetch(url);
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.data)) {
+        const fetchedConvs: Conversation[] = data.data.map((rawConv: any, idx: number) => ({
+          ...rawConv,
+          id: rawConv.id || `conv_${idx}`,
+          channelType: rawConv.channelType || 'TELEGRAM',
+          unreadCount:
+            activeConvIdRef.current === rawConv.id || readChatIdsRef.current.has(rawConv.id)
+              ? 0
+              : rawConv.unreadCount ?? 0,
+          customer: rawConv.customer || {
+            id: rawConv.customerId || `cust_${idx}`,
+            name: rawConv.customerName || 'Telegram Customer',
+            phone: '',
+            tags: ['Customer'],
+            totalOrders: 0,
+            totalSpentMmk: 0,
+            identities: [],
+          },
+        }));
+
+        setConversations((prev) => {
+          const mergedMap = new Map<string, Conversation>();
+          if (cursor) {
+            prev.forEach((c) => mergedMap.set(c.id, c));
+          }
+          fetchedConvs.forEach((c) => {
+            const deletedAt = deletedChatsRef.current.get(c.id);
+            const convTime = c.lastMessageAt ? new Date(c.lastMessageAt).getTime() : 0;
+            if (deletedAt && convTime <= deletedAt + 2000) return;
+            mergedMap.set(c.id, c);
+          });
+          if (!cursor) {
+            // Preserve local-only simulated threads if any exist in state
+            prev.forEach((c) => {
+              if (c.id.startsWith('conv_inbound_') && !mergedMap.has(c.id)) {
+                mergedMap.set(c.id, c);
+              }
+            });
+          }
+          const next = Array.from(mergedMap.values()).sort((a, b) => {
+            const tA = a.lastMessageAt ? new Date(a.lastMessageAt).getTime() : 0;
+            const tB = b.lastMessageAt ? new Date(b.lastMessageAt).getTime() : 0;
+            return tB - tA;
+          });
+          try {
+            localStorage.setItem(convStorageKey, JSON.stringify(next));
+          } catch {}
+          return next;
+        });
+
+        setConvNextCursor(data.nextCursor || null);
+        setHasMoreConvs(!!data.hasMore);
+        hasInitializedChatsRef.current = true;
+      }
+    } catch {
+    } finally {
+      if (cursor) setIsLoadingMoreConvs(false);
+    }
+  };
+
+  const fetchMessagesForConversation = async (convId: string, cursor?: string) => {
+    if (!convId || !getAuthToken()) return;
+    if (cursor) setIsLoadingOlderMsgs(true);
+    try {
+      const url = `${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(
+        convId
+      )}/messages?limit=40${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+      const res = await authFetch(url);
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.data)) {
+        const fetchedMsgs: Message[] = data.data;
+        setMessages((prev) => {
+          const existing = prev[convId] || [];
+          const msgMap = new Map<string, Message>();
+          if (cursor) {
+            fetchedMsgs.forEach((m) => msgMap.set(m.id, m));
+            existing.forEach((m) => msgMap.set(m.id, m));
+          } else {
+            fetchedMsgs.forEach((m) => msgMap.set(m.id, m));
+            // Keep very recent pending optimistic local messages
+            const now = Date.now();
+            existing.forEach((m) => {
+              if (m.id.startsWith('m_') && now - new Date(m.createdAt).getTime() < 20000) {
+                const alreadyExists = fetchedMsgs.some(
+                  (fm) =>
+                    fm.id === m.id ||
+                    (m.clientMessageId && fm.clientMessageId === m.clientMessageId)
+                );
+                if (!alreadyExists) msgMap.set(m.id, m);
+              }
+            });
+          }
+          const combined = Array.from(msgMap.values()).sort(
+            (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+          );
+          const next = { ...prev, [convId]: combined };
+          try {
+            localStorage.setItem(msgStorageKey, JSON.stringify(next));
+          } catch {}
+          return next;
+        });
+
+        setMsgCursorByConv((prev) => ({ ...prev, [convId]: data.nextCursor || null }));
+        setMsgHasMoreByConv((prev) => ({ ...prev, [convId]: !!data.hasMore }));
+      }
+    } catch {
+    } finally {
+      if (cursor) setIsLoadingOlderMsgs(false);
+    }
+  };
+
+  // Hydrate cached conversations immediately and perform initial REST sync (Socket.IO drives live updates)
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUser || !isAuthenticated || !authToken) return;
 
     try {
-      if (typeof window !== 'undefined' && window.location.search.includes('clear=true')) {
-        try {
-          localStorage.removeItem(convStorageKey);
-          localStorage.removeItem(msgStorageKey);
-        } catch {}
-      }
-
       const savedConvs = localStorage.getItem(convStorageKey);
       const savedMsgs = localStorage.getItem(msgStorageKey);
 
-      // Multi-tenant isolation: demo mock conversations ONLY for demo mode (e.g. org_demo)
-      // Real user shops start with a 100% clean inbox!
       const isDemoOrg = orgId === 'org_demo';
-      const defaultConvs = isDemoOrg ? INITIAL_CONVERSATIONS : [];
-      const defaultMsgs = isDemoOrg ? INITIAL_MESSAGES : {};
+      let initialConvs: Conversation[] = savedConvs
+        ? JSON.parse(savedConvs)
+        : isDemoOrg
+        ? INITIAL_CONVERSATIONS
+        : [];
+      const initialMsgs: Record<string, Message[]> = savedMsgs
+        ? JSON.parse(savedMsgs)
+        : isDemoOrg
+        ? INITIAL_MESSAGES
+        : {};
 
-      let initialConvs: Conversation[] = savedConvs ? JSON.parse(savedConvs) : defaultConvs;
-      let initialMsgs: Record<string, Message[]> = savedMsgs ? JSON.parse(savedMsgs) : defaultMsgs;
-
-      // Defensive customer sanitation for all loaded conversations
       if (Array.isArray(initialConvs)) {
-        initialConvs = initialConvs.map((c, idx) => ({
-          ...c,
-          id: c.id || `conv_${idx}`,
-          unreadCount: c.unreadCount ?? 0,
-          customer: {
-            id: c.customer?.id || c.customerId || `cust_${idx}`,
-            name: c.customer?.name || (c as any).customerName || 'Telegram Customer',
-            phone: c.customer?.phone || (c as any).phone || '',
-            address: c.customer?.address || '',
-            city: c.customer?.city || '',
-            totalOrders: c.customer?.totalOrders ?? 0,
-            totalSpentMmk: c.customer?.totalSpentMmk ?? 0,
-            tags: c.customer?.tags || ['Customer'],
-            identities: c.customer?.identities || [],
-          },
-        }));
+        initialConvs = initialConvs
+          .filter((c) => isDemoOrg || !['conv_1', 'conv_2', 'conv_3', 'conv_4'].includes(c.id))
+          .map((c, idx) => ({
+            ...c,
+            id: c.id || `conv_${idx}`,
+            unreadCount: c.unreadCount ?? 0,
+            customer: {
+              id: c.customer?.id || c.customerId || `cust_${idx}`,
+              name: c.customer?.name || (c as any).customerName || 'Telegram Customer',
+              phone: c.customer?.phone || (c as any).phone || '',
+              address: c.customer?.address || '',
+              city: c.customer?.city || '',
+              totalOrders: c.customer?.totalOrders ?? 0,
+              totalSpentMmk: c.customer?.totalSpentMmk ?? 0,
+              tags: c.customer?.tags || ['Customer'],
+              identities: c.customer?.identities || [],
+            },
+          }));
       } else {
         initialConvs = [];
-      }
-
-      // Filter out demo mock conversations (conv_1, conv_2, conv_3, conv_4) for real organizations!
-      if (!isDemoOrg && initialConvs.length > 0) {
-        const cleanedConvs = initialConvs.filter((c) => !['conv_1', 'conv_2', 'conv_3', 'conv_4'].includes(c.id));
-        if (cleanedConvs.length !== initialConvs.length) {
-          initialConvs = cleanedConvs;
-          try { localStorage.setItem(convStorageKey, JSON.stringify(initialConvs)); } catch {}
-        }
-      }
-
-      // Check if user has an active Telegram bot connected in localStorage
-      const savedChannels = localStorage.getItem(channelStorageKey);
-      if (savedChannels) {
-        const channelsList = JSON.parse(savedChannels);
-        const activeTg = channelsList.find((c: any) => c.type === 'TELEGRAM' && c.isActive);
-        if (activeTg && activeTg.accountName && activeTg.accountName !== 'မချိတ်ဆက်ရသေးပါ') {
-          // If no conversation currently reflects this bot, inject a welcoming bot thread
-          const cleanBot = activeTg.accountName.startsWith('@') ? activeTg.accountName : `@${activeTg.accountName}`;
-          const hasTgBotConv = initialConvs.some((c) => 
-            c.channelType === 'TELEGRAM' && (c.customer?.name?.includes(cleanBot) || c.lastMessageSnippet?.includes(cleanBot))
-          );
-          if (!hasTgBotConv) {
-            const botConvId = `conv_tg_${Date.now()}`;
-            const botCustId = `cust_tg_${Date.now()}`;
-            const nowIso = new Date().toISOString();
-            const welcomeConv: Conversation = {
-              id: botConvId,
-              organizationId: orgId,
-              customerId: botCustId,
-              channelConnectionId: 'chan_tg_active',
-              status: 'ACTIVE',
-              handoverStatus: 'HUMAN_REQUESTED',
-              channelType: 'TELEGRAM',
-              externalThreadId: `tg_${Date.now().toString().slice(-6)}`,
-              unreadCount: 1,
-              lastMessageSnippet: `မင်္ဂလာပါရှင် ${cleanBot} မှ ကြိုဆိုပါသည်ခင်ဗျာ။ စာတိုစမ်းသပ်ချက် အောင်မြင်ပါသည်! 🚀`,
-              lastMessageAt: nowIso,
-              customer: {
-                id: botCustId,
-                name: `ကိုကျော်စွာ (${cleanBot})`,
-                phone: '09791234567',
-                address: 'လှည်းတန်း၊ ကမာရွတ်မြို့နယ်',
-                city: 'ရန်ကုန်',
-                tags: ['Telegram Lead', 'Live Bot'],
-                totalOrders: 1,
-                totalSpentMmk: 35000,
-                identities: [
-                  {
-                    id: `id_tg_${Date.now()}`,
-                    channelType: 'TELEGRAM',
-                    externalId: `tg_user_1`,
-                    externalUsername: '@kyawswar_mm',
-                  },
-                ],
-              },
-              assignedAgent: currentUser?.name ? { id: currentUser.id || 'agent_me', name: currentUser.name } : undefined,
-            };
-
-            const welcomeMsg: Message = {
-              id: `msg_tg_${Date.now()}`,
-              conversationId: botConvId,
-              senderType: 'CUSTOMER',
-              senderName: `ကိုကျော်စွာ (@kyawswar_mm)`,
-              type: 'TEXT',
-              content: `မင်္ဂလာပါရှင် ${cleanBot} bot အား ချိတ်ဆက်ထားသည်ကို တွေ့ရှိရပါသဖြင့် စာတိုစမ်းသပ် ပေးပို့လိုက်ပါသည်ခင်ဗျာ။ မင်္ဂလာရှိသော နေ့လေးဖြစ်ပါစေရှင့်! 👕🌟`,
-              isInternal: false,
-              createdAt: nowIso,
-            };
-
-            initialConvs = [welcomeConv, ...initialConvs];
-            initialMsgs[botConvId] = [welcomeMsg];
-            localStorage.setItem(convStorageKey, JSON.stringify(initialConvs));
-            localStorage.setItem(msgStorageKey, JSON.stringify(initialMsgs));
-          }
-        }
       }
 
       setConversations(initialConvs);
       setMessages(initialMsgs);
       if (initialConvs.length > 0 && typeof window !== 'undefined' && window.innerWidth >= 1024) {
-        setActiveConversationId(initialConvs[0].id);
+        const firstId = initialConvs[0].id;
+        setActiveConversationId(firstId);
+        fetchMessagesForConversation(firstId);
       }
 
-      // Sync any live Telegram conversations received by backend 24/7 Long Polling
-      const syncTelegramChats = () => {
-        // Auto-check live Telegram bot status on backend to sync across devices (e.g. Mobile App)
-        fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/status?organizationId=${encodeURIComponent(orgId)}`)
-          .then((r) => r.json())
-          .then((status) => {
-            try {
-              const savedCh = localStorage.getItem(channelStorageKey);
-              let list = savedCh ? JSON.parse(savedCh) : null;
-              if (!Array.isArray(list) || list.length === 0) {
-                list = getInitialChannels(lang === 'my', getApiBaseUrl());
-              }
-              const tgIdx = list.findIndex((c: any) => c.type === 'TELEGRAM');
-              if (tgIdx >= 0) {
-                if (status && status.success && status.isActive && status.botUsername) {
-                  list[tgIdx].isActive = true;
-                  list[tgIdx].accountName = status.botUsername;
-                } else if (status && status.success && !status.isActive) {
-                  list[tgIdx].isActive = false;
-                  list[tgIdx].accountName = lang === 'my' ? 'မချိတ်ဆက်ရသေးပါ' : 'Not Connected';
-                  if (orgId !== 'org_royal') {
-                    try { localStorage.removeItem('chatechat_telegram_token_' + orgId); } catch {}
-                  }
-                }
-                localStorage.setItem(channelStorageKey, JSON.stringify(list));
-              }
-            } catch {}
-          })
-          .catch(() => {});
-
-        // Always fetch Telegram chats so all agents and mobile devices in the workspace can view customer conversations
-        fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/chats?organizationId=${encodeURIComponent(orgId)}`)
-          .then((r) => r.json())
-          .then((data) => {
-            if (data && data.success && data.chats) {
-              const chats = data.chats;
-              const chatKeys = Object.keys(chats);
-              if (chatKeys.length > 0) {
-                setConversations((prev) => {
-                  let updated = [...prev];
-                  let hasChange = false;
-                  for (const key of chatKeys) {
-                    const entry = chats[key];
-                    if (entry && entry.conv) {
-                      const rawConv = entry.conv;
-                      const resolvedConvId = rawConv.id || key;
-                      const deletedAt = deletedChatsRef.current.get(resolvedConvId);
-                      const convTime = rawConv.lastMessageAt ? new Date(rawConv.lastMessageAt).getTime() : 0;
-                      if (deletedAt && convTime <= deletedAt + 2000) {
-                        continue;
-                      }
-                      const safeCustomer = rawConv.customer || {
-                        id: rawConv.customerId || `cust_${key}`,
-                        name: rawConv.customerName || (rawConv.externalThreadId ? `@${rawConv.externalThreadId}` : 'Telegram Customer'),
-                        phone: rawConv.phone || '',
-                        identities: [],
-                      };
-                      const safeConv: Conversation = {
-                        ...rawConv,
-                        id: resolvedConvId,
-                        channelType: rawConv.channelType || 'TELEGRAM',
-                        customer: safeCustomer,
-                      };
-                      const idx = updated.findIndex((c) => c.id === safeConv.id);
-                      const isCurrentlyActive = activeConvIdRef.current === safeConv.id;
-                      const isMarkedRead = isCurrentlyActive || readChatIdsRef.current.has(safeConv.id);
-                      const targetUnread = isMarkedRead ? 0 : (safeConv.unreadCount || 0);
-                      if (idx >= 0) {
-                        if (
-                          updated[idx].lastMessageAt !== safeConv.lastMessageAt ||
-                          updated[idx].lastMessageSnippet !== safeConv.lastMessageSnippet ||
-                          updated[idx].handoverStatus !== safeConv.handoverStatus ||
-                          updated[idx].status !== safeConv.status ||
-                          updated[idx].unreadCount !== targetUnread ||
-                          !updated[idx].customer
-                        ) {
-                          updated[idx] = {
-                            ...updated[idx],
-                            ...safeConv,
-                            unreadCount: targetUnread,
-                          };
-                          hasChange = true;
-                        }
-                      } else {
-                        updated = [{ ...safeConv, unreadCount: targetUnread }, ...updated];
-                        hasChange = true;
-                      }
-                    }
-                  }
-                  if (hasChange) {
-                    updated.sort((a, b) => {
-                      const timeA = a.lastMessageAt ? new Date(a.lastMessageAt).getTime() : 0;
-                      const timeB = b.lastMessageAt ? new Date(b.lastMessageAt).getTime() : 0;
-                      return timeB - timeA;
-                    });
-                    try { localStorage.setItem(convStorageKey, JSON.stringify(updated)); } catch {}
-                    return updated;
-                  }
-                  return prev;
-                });
-
-                setMessages((prev) => {
-                  let updated = { ...prev };
-                  let hasNewMsg = false;
-                  let hasNewCustomerMsg = false;
-                  let latestCustMsgSnippet: any = null;
-                  for (const key of chatKeys) {
-                    const entry = chats[key];
-                    const convIdForEntry = entry?.conv?.id || key;
-                    const deletedAt = deletedChatsRef.current.get(convIdForEntry);
-                    const entryTime = entry?.conv?.lastMessageAt ? new Date(entry.conv.lastMessageAt).getTime() : 0;
-                    if (deletedAt && entryTime <= deletedAt + 2000) {
-                      continue;
-                    }
-                    if (entry && Array.isArray(entry.messages)) {
-                      // Deduplicate server messages by id AND content/sender/timestamp
-                      const cleanServerMessages: Message[] = [];
-                      for (const msg of entry.messages) {
-                        const isDup = cleanServerMessages.some(
-                          (m) =>
-                            m.id === msg.id ||
-                            (msg.clientMessageId && (m.id === msg.clientMessageId || m.clientMessageId === msg.clientMessageId)) ||
-                            (m.senderType === msg.senderType &&
-                              m.content?.trim() === msg.content?.trim() &&
-                              Math.abs(new Date(m.createdAt).getTime() - new Date(msg.createdAt).getTime()) < 15000)
-                        );
-                        if (!isDup) {
-                          cleanServerMessages.push(msg);
-                        }
-                      }
-
-                      const serverIdSet = new Set(cleanServerMessages.map((m) => m.id));
-                      const serverClientIds = new Set(
-                        cleanServerMessages.filter((m) => m.clientMessageId).map((m) => m.clientMessageId!)
-                      );
-
-                      // Retain any pending local optimistic messages (< 20 seconds old) that haven't been confirmed yet
-                      const localMessages = prev[key] || [];
-                      const pendingOptimistic: Message[] = [];
-                      const now = Date.now();
-
-                      for (const localMsg of localMessages) {
-                        if (localMsg.id.startsWith('m_')) {
-                          const isAlreadyOnServer =
-                            serverIdSet.has(localMsg.id) ||
-                            (localMsg.clientMessageId && serverClientIds.has(localMsg.clientMessageId)) ||
-                            cleanServerMessages.some(
-                              (sm) =>
-                                sm.senderType === 'AGENT' &&
-                                sm.content?.trim() === localMsg.content?.trim() &&
-                                Math.abs(new Date(sm.createdAt).getTime() - new Date(localMsg.createdAt).getTime()) < 10000
-                            );
-
-                          if (!isAlreadyOnServer) {
-                            const age = now - new Date(localMsg.createdAt).getTime();
-                            if (age < 20000) {
-                              pendingOptimistic.push(localMsg);
-                            }
-                          }
-                        }
-                      }
-
-                      // Merge server messages with pending optimistic messages
-                      const combined = [...cleanServerMessages, ...pendingOptimistic];
-                      combined.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-
-                      const prevList = prev[key] || [];
-                      const isDifferent =
-                        prevList.length !== combined.length ||
-                        prevList[prevList.length - 1]?.id !== combined[combined.length - 1]?.id;
-
-                      if (!hasInitializedChatsRef.current) {
-                        for (const m of combined) {
-                          if (m.id) notifiedMsgIds.add(m.id);
-                        }
-                      }
-
-                      if (isDifferent) {
-                        updated[key] = combined;
-                        hasNewMsg = true;
-
-                        // Trigger alert chime once for genuinely unseen inbound customer messages
-                        if (hasInitializedChatsRef.current) {
-                          const prevIdSet = new Set(prevList.map((m) => m.id));
-                          const newCustMsgs = combined.filter(
-                            (m) => !prevIdSet.has(m.id) && !notifiedMsgIds.has(m.id) && m.senderType === 'CUSTOMER'
-                          );
-                          if (newCustMsgs.length > 0) {
-                            hasNewCustomerMsg = true;
-                            for (let i = 0; i < newCustMsgs.length - 1; i++) {
-                              if (newCustMsgs[i].id) notifiedMsgIds.add(newCustMsgs[i].id);
-                            }
-                            latestCustMsgSnippet = newCustMsgs[newCustMsgs.length - 1];
-                          }
-                        }
-                      }
-                    }
-                  }
-                  if (hasNewCustomerMsg && latestCustMsgSnippet) {
-                    const title = latestCustMsgSnippet?.senderName || 'Customer (Telegram)';
-                    const snippet = latestCustMsgSnippet?.content || 'မက်ဆေ့ခ်ျအသစ် ရောက်ရှိလာပါသည်';
-                    playAlertChime(title, snippet, latestCustMsgSnippet?.id);
-                  }
-                  if (hasNewMsg) {
-                    try { localStorage.setItem(msgStorageKey, JSON.stringify(updated)); } catch {}
-                    return updated;
-                  }
-                  return prev;
-                });
-                hasInitializedChatsRef.current = true;
-              }
+      // Sync Telegram bot status cleanly
+      authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/status?organizationId=${encodeURIComponent(orgId)}`)
+        .then((r) => r.json())
+        .then((status) => {
+          try {
+            const savedCh = localStorage.getItem(channelStorageKey);
+            let list = savedCh ? JSON.parse(savedCh) : null;
+            if (!Array.isArray(list) || list.length === 0) {
+              list = getInitialChannels(lang === 'my', getApiBaseUrl());
             }
-          })
-          .catch(() => {});
-      };
+            const tgIdx = list.findIndex((c: any) => c.type === 'TELEGRAM');
+            if (tgIdx >= 0 && status?.success) {
+              if (status.isActive && status.botUsername) {
+                list[tgIdx].isActive = true;
+                list[tgIdx].accountName = status.botUsername;
+              } else if (!status.isActive) {
+                list[tgIdx].isActive = false;
+                list[tgIdx].accountName = lang === 'my' ? 'မချိတ်ဆက်ရသေးပါ' : 'Not Connected';
+              }
+              localStorage.setItem(channelStorageKey, JSON.stringify(list));
+            }
+          } catch {}
+        })
+        .catch(() => {});
 
-      // Run once immediately
-      syncTelegramChats();
+      fetchConversations();
+      fetchQuotaDetails();
+      fetchCustomers();
 
-      // Auto-heal Telegram polling if backend restarted or container was recreated
-      const checkAndAutoResumeTelegram = () => {
-        try {
-          const savedToken = localStorage.getItem('chatechat_telegram_token_' + orgId) || (orgId === 'org_royal' ? localStorage.getItem('chatechat_telegram_token') : null);
-          if (savedToken) {
-            fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/status?organizationId=${encodeURIComponent(orgId)}`)
-              .then((r) => r.json())
-              .then((status) => {
-                if (status && status.success && !status.isRunning) {
-                  console.log('🔄 Telegram polling is idle on backend, auto-resuming...');
-                  fetch(`${getApiBaseUrl()}/api/v1/webhooks/connect/telegram`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      botToken: savedToken,
-                      organizationId: orgId,
-                      assignAllAgents: true,
-                    }),
-                  }).catch(() => {});
-                }
-              })
-              .catch(() => {});
+      // Request Web Notification permission when not inside Android APK
+      if (typeof window !== 'undefined' && !(window as any).AndroidNativeAudio && 'Notification' in window) {
+        if (Notification.permission === 'default') {
+          Notification.requestPermission().catch(() => {});
+        }
+      }
+
+      const handleVisibility = () => {
+        if (document.visibilityState === 'visible') {
+          fetchConversations();
+          if (activeConvIdRef.current) {
+            fetchMessagesForConversation(activeConvIdRef.current);
           }
-        } catch {}
+        }
       };
+      document.addEventListener('visibilitychange', handleVisibility);
 
-      checkAndAutoResumeTelegram();
+      // Gentle 45s safety resync fallback (no 2.5s aggressive polling!)
+      const safetySyncInterval = setInterval(() => {
+        fetchConversations();
+      }, 45000);
 
-      // Poll every 2.5 seconds in background for guaranteed instant updates
-      const tgSyncInterval = setInterval(syncTelegramChats, 2500);
-      return () => clearInterval(tgSyncInterval);
+      return () => {
+        document.removeEventListener('visibilitychange', handleVisibility);
+        clearInterval(safetySyncInterval);
+      };
     } catch (e) {
-      console.error('Failed to load user conversations from localStorage:', e);
+      console.error('Failed to initialize workspace conversations:', e);
     }
-  }, [currentUser]);
+  }, [currentUser, isAuthenticated, authToken, orgId]);
 
   // 3-Minute Agent Inactivity Auto-Handback to Bot
   useEffect(() => {
@@ -1034,7 +970,7 @@ export default function InboxPage() {
               if (c.channelType === 'TELEGRAM') {
                 const tgChatId = c.externalThreadId?.replace(/^tg_/, '');
                 if (tgChatId) {
-                  fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/resolve`, {
+                  authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/resolve`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ chatId: tgChatId, isAutoHandback: true, markResolved: false }),
@@ -1074,6 +1010,8 @@ export default function InboxPage() {
     teamCode?: string;
   }) => {
     localStorage.setItem('chatechat_agent_session', JSON.stringify(user));
+    setAuthTokenState(getAuthToken());
+    setReauthNotice(null);
     setCurrentUser(user);
     setIsAuthenticated(true);
   };
@@ -1081,6 +1019,8 @@ export default function InboxPage() {
   const handleLogout = () => {
     if (confirm('စနစ်ထဲမှ ထွက်ခွာမည် သေချာပါသလား?')) {
       localStorage.removeItem('chatechat_agent_session');
+      clearAuthToken();
+      setAuthTokenState('');
       setCurrentUser(null);
       setIsAuthenticated(false);
     }
@@ -1124,31 +1064,12 @@ export default function InboxPage() {
     },
   ]);
 
-  // Dynamic quota details based on actual connected channels
+  // Dynamic quota details loaded from backend & connected channels
   const [activeChannelsCount, setActiveChannelsCount] = useState<number>(0);
-
-  useEffect(() => {
-    const updateQuota = () => {
-      try {
-        const saved = localStorage.getItem(channelStorageKey);
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) {
-            const count = parsed.filter((c: any) => c.isActive && c.type !== 'WEB_WIDGET').length;
-            setActiveChannelsCount(count);
-          }
-        }
-      } catch {}
-    };
-    updateQuota();
-    const interval = setInterval(updateQuota, 2500);
-    return () => clearInterval(interval);
-  }, [channelStorageKey]);
-
-  const quotaDetails: ChannelQuotaDetails = {
+  const [quotaDetails, setQuotaDetails] = useState<ChannelQuotaDetails>({
     maxChannels: 3,
-    activeChannelsCount: activeChannelsCount,
-    remainingSlots: Math.max(0, 3 - activeChannelsCount),
+    activeChannelsCount: 0,
+    remainingSlots: 3,
     planConfig: {
       tier: 'TIER_3_CHANNELS',
       name: '3 Channels Pro Plan',
@@ -1156,17 +1077,24 @@ export default function InboxPage() {
       maxChannels: 3,
     },
     channels: [
-      { channelType: 'TELEGRAM', accountName: 'Telegram Bot API', isActive: activeChannelsCount > 0 },
+      { channelType: 'TELEGRAM', accountName: 'Telegram Bot API', isActive: false },
       { channelType: 'MESSENGER', accountName: 'Facebook Messenger', isActive: false },
       { channelType: 'VIBER', accountName: 'Viber Business & Bot', isActive: false },
       { channelType: 'TIKTOK', accountName: 'TikTok Direct Messages', isActive: false },
     ],
-  };
+  });
 
-  // Socket.IO hook for real-time live events (isolated per organization)
+  // Socket.IO hook for real-time live events (authenticated with JWT, isolated per organization)
   const { sendOutgoingMessage, joinConversation } = useSocket({
     organizationId: orgId,
     agentId: currentUser?.id || 'agent_1',
+    token: isAuthenticated ? authToken : null,
+    onReconnect: () => {
+      fetchConversations();
+      if (activeConvIdRef.current) {
+        fetchMessagesForConversation(activeConvIdRef.current);
+      }
+    },
     onIncomingMessage: (data) => {
       const { message, conversation } = data;
       if (!message || !message.conversationId) return;
@@ -1190,6 +1118,20 @@ export default function InboxPage() {
       if (message.senderType === 'CUSTOMER' && !notifiedMsgIds.has(message.id)) {
         const notifTitle = conversation?.customer?.name || message.senderName || 'Customer';
         playAlertChime(notifTitle, message.content, message.id);
+
+        // Browser notification when web tab is hidden
+        if (
+          typeof window !== 'undefined' &&
+          !(window as any).AndroidNativeAudio &&
+          typeof document !== 'undefined' &&
+          document.hidden &&
+          'Notification' in window &&
+          Notification.permission === 'granted'
+        ) {
+          try {
+            new Notification(notifTitle, { body: message.content || 'မက်ဆေ့ခ်ျအသစ် ရောက်ရှိလာပါသည်' });
+          } catch {}
+        }
       }
 
       const isCurrentlyActive = activeConvIdRef.current === convId;
@@ -1387,7 +1329,7 @@ export default function InboxPage() {
     if (!isInternal) {
       if (activeConversationId.startsWith('conv_tg_')) {
         const chatId = activeConversationId.replace('conv_tg_', '');
-        fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/send-message`, {
+        authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/send-message`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chatId, text: content, agentName: senderName, clientMessageId }),
@@ -1424,6 +1366,108 @@ export default function InboxPage() {
     }
   };
 
+  const handleSendMedia = async (file: File, caption: string = '') => {
+    if (!activeConversationId) return;
+    const convIdToSend = activeConversationId;
+    const senderName = currentUser?.name || 'အေးဂျင့်';
+    const senderId = currentUser?.id || 'agent_1';
+    const clientMessageId = `m_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('organizationId', orgId);
+    formData.append('conversationId', convIdToSend);
+
+    const uploadRes = await authFetch(`${getApiBaseUrl()}/api/v1/media/upload`, {
+      method: 'POST',
+      body: formData,
+    });
+    const uploadJson = await uploadRes.json();
+    if (!uploadRes.ok || !uploadJson?.success || !uploadJson?.media) {
+      throw new Error(uploadJson?.error || 'ဖိုင် Upload မအောင်မြင်ပါ');
+    }
+
+    const media = uploadJson.media;
+    const snippet =
+      caption.trim() ||
+      (media.messageType === 'IMAGE'
+        ? `📷 ${media.filename}`
+        : media.messageType === 'AUDIO'
+        ? '🎤 [အသံဖိုင် / Voice Message]'
+        : media.messageType === 'VIDEO'
+        ? `🎬 ${media.filename}`
+        : `📎 ${media.filename}`);
+
+    const optimisticMsg: Message = {
+      id: clientMessageId,
+      clientMessageId,
+      conversationId: convIdToSend,
+      senderType: 'AGENT',
+      senderId,
+      senderName,
+      type: media.messageType,
+      content: snippet,
+      mediaUrl: media.url,
+      isInternal: false,
+      createdAt: new Date().toISOString(),
+      status: 'sending',
+    };
+
+    setMessages((prev) => {
+      const next = {
+        ...prev,
+        [convIdToSend]: [...(prev[convIdToSend] || []), optimisticMsg],
+      };
+      try { localStorage.setItem(msgStorageKey, JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    if (convIdToSend.startsWith('conv_tg_')) {
+      const chatId = convIdToSend.replace('conv_tg_', '');
+      const sendRes = await authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/send-media`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chatId,
+          mediaId: media.id,
+          caption,
+          agentName: senderName,
+          clientMessageId,
+          organizationId: orgId,
+        }),
+      });
+      const sendJson = await sendRes.json();
+      if (!sendRes.ok || !sendJson?.success) {
+        throw new Error(sendJson?.error || 'Telegram သို့ ဖိုင်ပေးပို့မှု မအောင်မြင်ပါ');
+      }
+      if (sendJson.message) {
+        setMessages((prev) => {
+          const list = prev[convIdToSend] || [];
+          const updated = list.map((m) =>
+            m.id === clientMessageId || m.clientMessageId === clientMessageId
+              ? { ...sendJson.message, status: 'sent' as const }
+              : m
+          );
+          const next = { ...prev, [convIdToSend]: updated };
+          try { localStorage.setItem(msgStorageKey, JSON.stringify(next)); } catch {}
+          return next;
+        });
+      }
+    } else {
+      await authFetch(`${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(convIdToSend)}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content: snippet,
+          type: media.messageType,
+          mediaUrl: media.url,
+          agentId: senderId,
+          agentName: senderName,
+        }),
+      });
+    }
+  };
+
   const handleAssignToMe = () => {
     if (!activeConversationId) return;
     const agentName = currentUser?.name || 'မသူဇာ';
@@ -1433,7 +1477,7 @@ export default function InboxPage() {
     if (currentConv?.channelType === 'TELEGRAM') {
       const tgChatId = currentConv.externalThreadId?.replace(/^tg_/, '');
       if (tgChatId) {
-        fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/takeover`, {
+        authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/takeover`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chatId: tgChatId, agentName }),
@@ -1492,13 +1536,13 @@ export default function InboxPage() {
 
     if (targetConv?.channelType === 'TELEGRAM' || targetId.startsWith('conv_tg_')) {
       const tgChatId = (targetConv?.externalThreadId || targetId).replace(/^conv_tg_/, '').replace(/^tg_/, '');
-      fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/resolve`, {
+      authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chatId: tgChatId, convId: targetId, markResolved: true }),
       }).catch(() => {});
     } else {
-      fetch(`${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(targetId)}/resolve`, {
+      authFetch(`${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(targetId)}/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       }).catch(() => {});
@@ -1527,10 +1571,15 @@ export default function InboxPage() {
 
     if (targetConv?.channelType === 'TELEGRAM' || targetId.startsWith('conv_tg_')) {
       const tgChatId = (targetConv?.externalThreadId || targetId).replace(/^conv_tg_/, '').replace(/^tg_/, '');
-      fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/reopen`, {
+      authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/reopen`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chatId: tgChatId, convId: targetId }),
+      }).catch(() => {});
+    } else {
+      authFetch(`${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(targetId)}/reopen`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
       }).catch(() => {});
     }
 
@@ -1562,13 +1611,13 @@ export default function InboxPage() {
 
     if (targetConv?.channelType === 'TELEGRAM' || targetId.startsWith('conv_tg_')) {
       const tgChatId = (targetConv?.externalThreadId || targetId).replace(/^conv_tg_/, '').replace(/^tg_/, '');
-      fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/delete-chat`, {
+      authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/delete-chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chatId: tgChatId, convId: targetId, organizationId: orgId }),
       }).catch(() => {});
     } else {
-      fetch(`${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(targetId)}/delete`, {
+      authFetch(`${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(targetId)}/delete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       }).catch(() => {});
@@ -1674,7 +1723,7 @@ export default function InboxPage() {
     setActiveConversationId(null);
     activeConvIdRef.current = null;
     try {
-      await fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/clear-chats`, {
+      await authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/clear-chats`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ organizationId: orgId }),
@@ -1682,9 +1731,28 @@ export default function InboxPage() {
     } catch {}
   };
 
+  // Merge conversation customers + CRM DB customers
+  const mergedCustomersList: Customer[] = (() => {
+    const map = new Map<string, Customer>();
+    crmCustomers.forEach((c) => {
+      if (c?.id) map.set(c.id, c);
+    });
+    conversations.forEach((conv) => {
+      const c = conv.customer;
+      if (c?.id && !map.has(c.id)) map.set(c.id, c);
+    });
+    return Array.from(map.values());
+  })();
+
   // If not authenticated, render Frontend Login View
   if (authLoaded && !isAuthenticated) {
-    return <LoginView onLoginSuccess={handleLoginSuccess} />;
+    return (
+      <LoginView
+        onLoginSuccess={handleLoginSuccess}
+        reauthNotice={reauthNotice}
+        prefillIdentifier={prefillIdentifier}
+      />
+    );
   }
 
   return (
@@ -1839,11 +1907,12 @@ export default function InboxPage() {
                     try {
                       localStorage.setItem(readStorageKey, JSON.stringify(Array.from(readChatIdsRef.current)));
                     } catch {}
-                    fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/mark-read`, {
+                    authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/mark-read`, {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ convId: id }),
                     }).catch(() => {});
+                    fetchMessagesForConversation(id);
                     setConversations((prev) => {
                       const updated = prev.map((c) => (c.id === id ? { ...c, unreadCount: 0 } : c));
                       try { localStorage.setItem(convStorageKey, JSON.stringify(updated)); } catch {}
@@ -1874,6 +1943,11 @@ export default function InboxPage() {
                   onDeleteConversation={handleDeleteConversation}
                   actionMenuConvId={actionMenuConvId}
                   setActionMenuConvId={setActionMenuConvId}
+                  hasMore={hasMoreConvs}
+                  isLoadingMore={isLoadingMoreConvs}
+                  onLoadMore={() => {
+                    if (convNextCursor) fetchConversations(convNextCursor);
+                  }}
                 />
               </div>
 
@@ -1888,10 +1962,18 @@ export default function InboxPage() {
                   messages={currentMessages}
                   cannedResponses={cannedResponses}
                   onSendMessage={handleSendMessage}
+                  onSendMedia={handleSendMedia}
                   onAssignToMe={handleAssignToMe}
                   onResolve={handleResolve}
                   onBack={() => setActiveConversationId(null)}
                   onToggleProfile={() => setShowMobileProfile((p) => !p)}
+                  hasMoreMessages={activeConversationId ? !!msgHasMoreByConv[activeConversationId] : false}
+                  isLoadingOlder={isLoadingOlderMsgs}
+                  onLoadOlderMessages={() => {
+                    if (activeConversationId && msgCursorByConv[activeConversationId]) {
+                      fetchMessagesForConversation(activeConversationId, msgCursorByConv[activeConversationId] || undefined);
+                    }
+                  }}
                 />
               </div>
 
@@ -1916,7 +1998,7 @@ export default function InboxPage() {
                         return updatedList;
                       });
                       if (convIdToUpdate) {
-                        fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/update-customer`, {
+                        authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/update-customer`, {
                           method: 'POST',
                           headers: { 'Content-Type': 'application/json' },
                           body: JSON.stringify({ convId: convIdToUpdate, customer: updated }),
@@ -1969,7 +2051,7 @@ export default function InboxPage() {
                             return updatedList;
                           });
                           if (convIdToUpdate) {
-                            fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/update-customer`, {
+                            authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/update-customer`, {
                               method: 'POST',
                               headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({ convId: convIdToUpdate, customer: updated }),
@@ -1994,8 +2076,12 @@ export default function InboxPage() {
           {activeNav === 'customers' && (
             <div className="flex-1 h-full overflow-y-auto pb-16 lg:pb-0">
               <CustomersView
-                customers={conversations.map((c) => c.customer).filter(Boolean)}
+                customers={mergedCustomersList}
                 lang={lang}
+                organizationId={orgId}
+                onCustomerCreated={(newCustomer) => {
+                  setCrmCustomers((prev) => [newCustomer, ...prev.filter((c) => c.id !== newCustomer.id)]);
+                }}
               />
             </div>
           )}
@@ -2007,8 +2093,10 @@ export default function InboxPage() {
                 quotaDetails={quotaDetails}
                 lang={lang}
                 currentUser={currentUser || undefined}
-                onBotConnected={(botName) => {
-                  handleSimulateInboundMessage('TELEGRAM', botName);
+                onBotConnected={() => {
+                  fetchConversations();
+                  fetchQuotaDetails();
+                  setActiveNav('inbox');
                 }}
                 onSendTestMessage={(channelType, botName) => {
                   handleSimulateInboundMessage(channelType, botName);
@@ -2020,7 +2108,7 @@ export default function InboxPage() {
           {/* 4. Gemini AI Sales Bot Assistant View */}
           {activeNav === 'ai' && (
             <div className="flex-1 h-full overflow-y-auto pb-16 lg:pb-0">
-              <AiBotView lang={lang} />
+              <AiBotView lang={lang} organizationId={orgId} />
             </div>
           )}
 

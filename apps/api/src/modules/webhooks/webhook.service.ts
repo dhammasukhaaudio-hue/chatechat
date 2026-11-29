@@ -7,6 +7,7 @@ import { tikTokAdapter } from './adapters/tiktok.adapter';
 import { IChannelAdapter } from './adapters/base.adapter';
 import { SubscriptionQuotaService } from '../subscriptions/quota.service';
 import { GeminiService } from '../ai/gemini.service';
+import { PushService } from '../push/push.service';
 
 export class WebhookService {
   private static adapters: Record<ChannelType, IChannelAdapter> = {
@@ -248,6 +249,14 @@ export class WebhookService {
         },
       });
     }
+
+    // Trigger Push Notification for backgrounded/killed mobile devices
+    PushService.notifyOrganization(orgId, {
+      messageId: savedMessage.id,
+      conversationId: conversation.id,
+      title: `${customer.name || 'Customer'} (${msg.channelType})`,
+      body: msg.text || `[${msg.type}]`,
+    }).catch(() => {});
 
     // F. Trigger Gemini AI Auto-Responder (Asynchronous background task)
     if (conversation.handoverStatus === 'BOT_HANDLING') {

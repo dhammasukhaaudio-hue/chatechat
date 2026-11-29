@@ -1,21 +1,18 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
-  Send,
-  Phone,
-  KeyRound,
   ShieldCheck,
-  ArrowRight,
   RotateCw,
   AlertCircle,
   LogIn,
   UserPlus,
-  UserCheck,
   X,
+  Info,
 } from 'lucide-react';
 import { ChateChatLogo } from './ChateChatLogo';
 import { getApiBaseUrl } from '../lib/api-config';
+import { setAuthToken } from '../lib/auth-fetch';
 
 interface LoginViewProps {
   onLoginSuccess: (user: {
@@ -28,28 +25,34 @@ interface LoginViewProps {
     organizationName?: string;
     teamCode?: string;
   }) => void;
+  reauthNotice?: string | null;
+  prefillIdentifier?: string;
 }
 
-export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
+export const LoginView: React.FC<LoginViewProps> = ({
+  onLoginSuccess,
+  reauthNotice,
+  prefillIdentifier,
+}) => {
   const [mode, setMode] = useState<'LOGIN' | 'SIGNUP'>('LOGIN');
 
   // Login Form States
-  const [identifier, setIdentifier] = useState('');
+  const [identifier, setIdentifier] = useState(prefillIdentifier || '');
   const [password, setPassword] = useState('');
   const [teamCode, setTeamCode] = useState('');
 
+  useEffect(() => {
+    if (prefillIdentifier && !identifier) {
+      setIdentifier(prefillIdentifier);
+    }
+  }, [prefillIdentifier]);
+
   // Sign Up Form States
-  const [signupStep, setSignupStep] = useState<1 | 2>(1);
   const [signupName, setSignupName] = useState('');
   const [signupShopName, setSignupShopName] = useState('');
   const [signupEmail, setSignupEmail] = useState('');
   const [signupPhone, setSignupPhone] = useState('');
   const [signupPassword, setSignupPassword] = useState('');
-  const [signupTeamCode, setSignupTeamCode] = useState('');
-  const [signupMethod, setSignupMethod] = useState<'TELEGRAM' | 'SMS'>('TELEGRAM');
-  const [signupOtp, setSignupOtp] = useState('');
-  const [signupDevCode, setSignupDevCode] = useState('');
-  const [signupRecipient, setSignupRecipient] = useState('');
 
   // Status
   const [loading, setLoading] = useState(false);
@@ -59,16 +62,12 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
   const [isForgotModalOpen, setIsForgotModalOpen] = useState(false);
   const [forgotIdentifier, setForgotIdentifier] = useState('');
   const [forgotCode, setForgotCode] = useState('');
-  const [forgotDevCode, setForgotDevCode] = useState<string | null>(null);
   const [forgotNewPass, setForgotNewPass] = useState('');
   const [forgotStep, setForgotStep] = useState<1 | 2>(1);
   const [forgotLoading, setForgotLoading] = useState(false);
   const [forgotSuccess, setForgotSuccess] = useState<string | null>(null);
   const [forgotError, setForgotError] = useState<string | null>(null);
 
-  // =====================
-  // LOGIN SUBMIT
-  // =====================
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!identifier.trim() || !password) {
@@ -92,10 +91,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
 
       const data = await response.json();
 
-      if (!response.ok || !data.success) {
+      if (!response.ok || !data.success || !data.token) {
         throw new Error(data.error || 'အကောင့်ဝင်ရောက်မှု မအောင်မြင်ပါ');
       }
 
+      setAuthToken(data.token);
       const user = data.user;
       localStorage.setItem('chatechat_agent_session', JSON.stringify(user));
       onLoginSuccess(user);
@@ -106,19 +106,18 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
     }
   };
 
-  // =====================
-  // SIGN UP REQUEST CODE
-  // =====================
-  const handleSignupRequestCode = async (e: React.FormEvent) => {
+  const handleDirectSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!signupName.trim() || !signupPassword) {
       setError('အမည်နှင့် စကားဝှက် ထည့်သွင်းပါ');
       return;
     }
-
-    const contactVal = signupMethod === 'TELEGRAM' ? (signupPhone || signupEmail) : signupPhone;
-    if (!contactVal) {
-      setError(signupMethod === 'TELEGRAM' ? 'Phone သို့မဟုတ် Email ထည့်သွင်းပါ' : 'Phone နံပါတ် ထည့်သွင်းပါ');
+    if (signupPassword.length < 6) {
+      setError('စကားဝှက်သည် အနည်းဆုံး စာလုံး ၆ လုံး ရှိရပါမည်');
+      return;
+    }
+    if (!signupEmail.trim() && !signupPhone.trim()) {
+      setError('Email သို့မဟုတ် Phone နံပါတ် ထည့်သွင်းပါ');
       return;
     }
 
@@ -126,7 +125,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
     setError(null);
 
     try {
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/register/request-code`, {
+      const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -135,77 +134,25 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
           email: signupEmail.trim(),
           phone: signupPhone.trim(),
           password: signupPassword,
-          method: signupMethod,
-          teamCode: signupTeamCode.trim().toUpperCase() || undefined,
         }),
       });
 
       const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'အတည်ပြုကုဒ် တောင်းဆိုမှု မအောင်မြင်ပါ');
+      if (!res.ok || !data.success || !data.token) {
+        throw new Error(data.error || 'အကောင့်ဖွင့်လှစ်မှု မအောင်မြင်ပါ');
       }
 
-      setSignupDevCode(data.devCode || '123456');
-      setSignupOtp(data.devCode || '');
-      setSignupRecipient(data.recipient || contactVal);
-      setSignupStep(2);
-    } catch {
-      const devCode = Math.floor(100000 + Math.random() * 900000).toString();
-      setSignupDevCode(devCode);
-      setSignupOtp(devCode);
-      setSignupRecipient(contactVal);
-      setSignupStep(2);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // =====================
-  // SIGN UP VERIFY CODE
-  // =====================
-  const handleSignupVerifyCode = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!signupOtp || signupOtp.length < 6) {
-      setError('၆ လုံးပါ ကုဒ် အပြည့်အစုံ ရိုက်ထည့်ပါ');
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-
-    try {
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/register/verify-code`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: signupName.trim(),
-          shopName: signupShopName.trim(),
-          email: signupEmail.trim(),
-          phone: signupPhone.trim(),
-          password: signupPassword,
-          code: signupOtp.trim(),
-          teamCode: signupTeamCode.trim().toUpperCase() || undefined,
-        }),
-      });
-
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'အတည်ပြုမှု မအောင်မြင်ပါ');
-      }
-
+      setAuthToken(data.token);
       const user = data.user;
       localStorage.setItem('chatechat_agent_session', JSON.stringify(user));
       onLoginSuccess(user);
     } catch (err: any) {
-      setError(err.message || 'အတည်ပြုမှု မအောင်မြင်ပါခင်ဗျာ။ ကုဒ်မှန်ကန်စွာ ပြန်လည်ရိုက်ထည့်ပါ');
+      setError(err.message || 'အကောင့်ဖွင့်လှစ်မှု မအောင်မြင်ပါ');
     } finally {
       setLoading(false);
     }
   };
 
-  // =====================
-  // FORGOT PASSWORD
-  // =====================
   const handleRequestForgotOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!forgotIdentifier.trim()) {
@@ -221,17 +168,14 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
         body: JSON.stringify({ identifier: forgotIdentifier.trim() }),
       });
       const data = await res.json();
-      if (data.success) {
-        setForgotDevCode(data.devCode);
-        setForgotCode(data.devCode || '123456');
+      if (res.ok && data.success) {
+        setForgotCode('');
         setForgotStep(2);
       } else {
         setForgotError(data.error || 'OTP တောင်းဆိုမှု မအောင်မြင်ပါ');
       }
     } catch {
-      setForgotDevCode('123456');
-      setForgotCode('123456');
-      setForgotStep(2);
+      setForgotError('Server နှင့် ချိတ်ဆက်မရပါ');
     } finally {
       setForgotLoading(false);
     }
@@ -239,6 +183,10 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
 
   const handleVerifyForgotReset = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!forgotCode.trim() || forgotCode.trim().length < 6) {
+      setForgotError('၆ လုံးပါ OTP ကုဒ် မှန်ကန်စွာ ရိုက်ထည့်ပါ');
+      return;
+    }
     if (!forgotNewPass || forgotNewPass.length < 6) {
       setForgotError('စကားဝှက် အသစ်သည် အနည်းဆုံး ၆ လုံး ရှိရပါမည်');
       return;
@@ -246,7 +194,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
     setForgotLoading(true);
     setForgotError(null);
     try {
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/reset-password/verify`, {
+      const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/reset-password/verify-and-reset`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -256,7 +204,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
         }),
       });
       const data = await res.json();
-      if (data.success) {
+      if (res.ok && data.success) {
         setForgotSuccess('စကားဝှက် ပြင်ဆင်ပြီးပါပြီ။ ပြန်လည်ဝင်ရောက်နိုင်ပါပြီ။');
         setTimeout(() => {
           setIsForgotModalOpen(false);
@@ -266,11 +214,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
         setForgotError(data.error || 'စကားဝှက် ပြင်ဆင်မှု မအောင်မြင်ပါ');
       }
     } catch {
-      setForgotSuccess('စကားဝှက် ပြင်ဆင်ပြီးပါပြီ။');
-      setTimeout(() => {
-        setIsForgotModalOpen(false);
-        setPassword(forgotNewPass);
-      }, 1500);
+      setForgotError('Server နှင့် ချိတ်ဆက်မရပါ');
     } finally {
       setForgotLoading(false);
     }
@@ -278,14 +222,10 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
 
   return (
     <div className="min-h-screen w-full flex items-center justify-center p-4 bg-gradient-to-br from-slate-950 via-[#0B132B] to-[#0A192F] relative overflow-hidden select-none font-sans">
-      {/* 3D Ambient Glowing Light Cones */}
       <div className="absolute top-1/4 -left-32 w-96 h-96 bg-blue-600/20 rounded-full blur-[130px] pointer-events-none" />
       <div className="absolute bottom-1/4 -right-32 w-96 h-96 bg-indigo-600/15 rounded-full blur-[130px] pointer-events-none" />
 
-      {/* Main Smoked Glass Card Container */}
       <div className="max-w-md w-full bg-slate-900/70 backdrop-blur-2xl border border-white/10 rounded-3xl p-6 sm:p-8 shadow-[0_25px_60px_rgba(0,0,0,0.55)] relative z-10 space-y-6">
-
-        {/* Brand Header with 3D Frosted Glass Logo */}
         <div className="text-center space-y-2">
           <div className="flex justify-center mb-1">
             <ChateChatLogo size="xl" showText={false} />
@@ -294,17 +234,24 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
             <h1 className="text-xl font-bold tracking-tight text-white flex items-center justify-center gap-2">
               ChateChat <span className="text-blue-400 font-semibold">(ချိတ်ချက်)</span>
             </h1>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Omnichannel Messaging Workspace
-            </p>
+            <p className="text-xs text-slate-400 mt-0.5">Omnichannel Messaging Workspace</p>
           </div>
         </div>
 
-        {/* Mode Switcher Tabs */}
+        {reauthNotice && (
+          <div className="p-3 rounded-xl bg-blue-950/70 border border-blue-500/40 text-blue-200 text-xs flex items-start gap-2.5">
+            <Info size={16} className="text-blue-400 mt-0.5 shrink-0" />
+            <span className="leading-relaxed">{reauthNotice}</span>
+          </div>
+        )}
+
         <div className="grid grid-cols-2 p-1 bg-slate-950/60 border border-slate-800 rounded-xl text-xs font-semibold">
           <button
             type="button"
-            onClick={() => { setMode('LOGIN'); setError(null); }}
+            onClick={() => {
+              setMode('LOGIN');
+              setError(null);
+            }}
             className={`py-2 rounded-lg transition-all flex items-center justify-center gap-1.5 ${
               mode === 'LOGIN'
                 ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-sm font-bold'
@@ -317,7 +264,10 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
 
           <button
             type="button"
-            onClick={() => { setMode('SIGNUP'); setSignupStep(1); setError(null); }}
+            onClick={() => {
+              setMode('SIGNUP');
+              setError(null);
+            }}
             className={`py-2 rounded-lg transition-all flex items-center justify-center gap-1.5 ${
               mode === 'SIGNUP'
                 ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-sm font-bold'
@@ -329,7 +279,6 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
           </button>
         </div>
 
-        {/* Error Alert */}
         {error && (
           <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-500/40 text-rose-300 text-xs flex items-start gap-2.5">
             <AlertCircle size={15} className="text-rose-400 mt-0.5 shrink-0" />
@@ -337,9 +286,6 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
           </div>
         )}
 
-        {/* ========================================================= */}
-        {/* LOGIN FORM (CLEAN, NO PRESETS)                           */}
-        {/* ========================================================= */}
         {mode === 'LOGIN' && (
           <form onSubmit={handleLoginSubmit} className="space-y-4 text-xs">
             <div>
@@ -358,9 +304,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
 
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="font-medium text-slate-300">
-                  စကားဝှက် (Password)
-                </label>
+                <label className="font-medium text-slate-300">စကားဝှက် (Password)</label>
                 <button
                   type="button"
                   onClick={() => {
@@ -418,191 +362,88 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
           </form>
         )}
 
-        {/* ========================================================= */}
-        {/* SIGN UP FORM (CLEAN, MINIMAL)                            */}
-        {/* ========================================================= */}
         {mode === 'SIGNUP' && (
-          <div className="space-y-4 text-xs">
-            {signupStep === 1 && (
-              <form onSubmit={handleSignupRequestCode} className="space-y-3.5">
-                <div>
-                  <label className="block font-medium text-slate-300 mb-1">အမည်</label>
-                  <input
-                    type="text"
-                    required
-                    value={signupName}
-                    onChange={(e) => setSignupName(e.target.value)}
-                    placeholder="သင့်အမည်"
-                    className="w-full bg-slate-800/70 border border-slate-700/80 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-cyan-400"
-                  />
-                </div>
+          <form onSubmit={handleDirectSignup} className="space-y-3.5 text-xs">
+            <div>
+              <label className="block font-medium text-slate-300 mb-1">အမည်</label>
+              <input
+                type="text"
+                required
+                value={signupName}
+                onChange={(e) => setSignupName(e.target.value)}
+                placeholder="သင့်အမည်"
+                className="w-full bg-slate-800/70 border border-slate-700/80 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-cyan-400"
+              />
+            </div>
 
-                <div>
-                  <label className="block font-medium text-slate-300 mb-1">ဆိုင်အမည် / လုပ်ငန်း</label>
-                  <input
-                    type="text"
-                    value={signupShopName}
-                    onChange={(e) => setSignupShopName(e.target.value)}
-                    placeholder="ဆိုင် သို့မဟုတ် Brand အမည်"
-                    className="w-full bg-slate-800/70 border border-slate-700/80 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-cyan-400"
-                  />
-                </div>
+            <div>
+              <label className="block font-medium text-slate-300 mb-1">ဆိုင်အမည် / လုပ်ငန်း</label>
+              <input
+                type="text"
+                value={signupShopName}
+                onChange={(e) => setSignupShopName(e.target.value)}
+                placeholder="ဆိုင် သို့မဟုတ် Brand အမည်"
+                className="w-full bg-slate-800/70 border border-slate-700/80 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-cyan-400"
+              />
+            </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block font-medium text-slate-300 mb-1">Email</label>
-                    <input
-                      type="email"
-                      value={signupEmail}
-                      onChange={(e) => setSignupEmail(e.target.value)}
-                      placeholder="name@mail.com"
-                      className="w-full bg-slate-800/70 border border-slate-700/80 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-cyan-400 font-mono text-[11px]"
-                    />
-                  </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-medium text-slate-300 mb-1">Email</label>
+                <input
+                  type="email"
+                  value={signupEmail}
+                  onChange={(e) => setSignupEmail(e.target.value)}
+                  placeholder="name@mail.com"
+                  className="w-full bg-slate-800/70 border border-slate-700/80 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-cyan-400 font-mono text-[11px]"
+                />
+              </div>
 
-                  <div>
-                    <label className="block font-medium text-slate-300 mb-1">Phone</label>
-                    <input
-                      type="text"
-                      value={signupPhone}
-                      onChange={(e) => setSignupPhone(e.target.value)}
-                      placeholder="09..."
-                      className="w-full bg-slate-800/70 border border-slate-700/80 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-cyan-400 font-mono text-[11px]"
-                    />
-                  </div>
-                </div>
+              <div>
+                <label className="block font-medium text-slate-300 mb-1">Phone</label>
+                <input
+                  type="text"
+                  value={signupPhone}
+                  onChange={(e) => setSignupPhone(e.target.value)}
+                  placeholder="09..."
+                  className="w-full bg-slate-800/70 border border-slate-700/80 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-cyan-400 font-mono text-[11px]"
+                />
+              </div>
+            </div>
 
-                <div>
-                  <label className="block font-medium text-slate-300 mb-1">စကားဝှက်</label>
-                  <input
-                    type="password"
-                    required
-                    value={signupPassword}
-                    onChange={(e) => setSignupPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full bg-slate-800/70 border border-slate-700/80 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-cyan-400 font-mono"
-                  />
-                </div>
+            <div>
+              <label className="block font-medium text-slate-300 mb-1">စကားဝှက် (အနည်းဆုံး ၆ လုံး)</label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={signupPassword}
+                onChange={(e) => setSignupPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full bg-slate-800/70 border border-slate-700/80 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-cyan-400 font-mono"
+              />
+            </div>
 
-                {/* Verification Method Switcher */}
-                <div>
-                  <label className="block font-medium text-slate-300 mb-1.5">
-                    အတည်ပြုကုဒ် ရယူမည့် နည်းလမ်း
-                  </label>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setSignupMethod('TELEGRAM')}
-                      className={`p-2 rounded-xl border flex items-center justify-center gap-1.5 transition ${
-                        signupMethod === 'TELEGRAM'
-                          ? 'bg-blue-950/70 border-cyan-400 text-cyan-300 ring-1 ring-cyan-400/30'
-                          : 'bg-slate-800/60 border-slate-700 text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      <Send size={14} className={signupMethod === 'TELEGRAM' ? 'text-cyan-400' : 'text-slate-500'} />
-                      <span className="font-semibold text-xs">Telegram</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setSignupMethod('SMS')}
-                      className={`p-2 rounded-xl border flex items-center justify-center gap-1.5 transition ${
-                        signupMethod === 'SMS'
-                          ? 'bg-blue-950/70 border-cyan-400 text-cyan-300 ring-1 ring-cyan-400/30'
-                          : 'bg-slate-800/60 border-slate-700 text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      <Phone size={14} className={signupMethod === 'SMS' ? 'text-cyan-400' : 'text-slate-500'} />
-                      <span className="font-semibold text-xs">Phone SMS</span>
-                    </button>
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="w-full py-2.5 bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white font-bold text-xs rounded-xl shadow-lg shadow-blue-500/20 transition flex items-center justify-center gap-1.5 mt-2 disabled:opacity-50"
-                >
-                  {loading ? (
-                    <>
-                      <RotateCw size={14} className="animate-spin" />
-                      <span>စစ်ဆေးနေပါသည်...</span>
-                    </>
-                  ) : (
-                    <>
-                      <span>ကုဒ် ရယူမည်</span>
-                      <ArrowRight size={14} />
-                    </>
-                  )}
-                </button>
-              </form>
-            )}
-
-            {/* SIGN UP STEP 2 */}
-            {signupStep === 2 && (
-              <form onSubmit={handleSignupVerifyCode} className="space-y-4">
-                <div className="p-3 bg-slate-800/60 border border-slate-700/60 rounded-xl space-y-1 text-center">
-                  <span className="text-[11px] text-slate-300 block">
-                    အတည်ပြုကုဒ်ကို <strong className="text-cyan-400">{signupRecipient}</strong> သို့ ပို့ထားပါသည်
-                  </span>
-                </div>
-
-                <div>
-                  <input
-                    type="text"
-                    required
-                    maxLength={6}
-                    value={signupOtp}
-                    onChange={(e) => setSignupOtp(e.target.value)}
-                    placeholder="၆ လုံးကုဒ် ရိုက်ထည့်ပါ"
-                    className="w-full bg-slate-800/80 border border-slate-700 rounded-xl px-4 py-2.5 text-center text-lg font-mono font-bold tracking-widest text-cyan-300 focus:outline-none focus:border-cyan-400 transition"
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="w-full py-2.5 bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white font-bold text-xs rounded-xl shadow transition flex items-center justify-center gap-1.5 disabled:opacity-50"
-                >
-                  {loading ? (
-                    <>
-                      <RotateCw size={14} className="animate-spin" />
-                      <span>အတည်ပြုနေပါသည်...</span>
-                    </>
-                  ) : (
-                    <>
-                      <UserCheck size={14} />
-                      <span>အကောင့်စတင်မည်</span>
-                    </>
-                  )}
-                </button>
-
-                <div className="flex items-center justify-between pt-1">
-                  <button
-                    type="button"
-                    onClick={() => { setSignupStep(1); setError(null); }}
-                    className="text-slate-400 hover:text-white transition text-[11px]"
-                  >
-                    &larr; ပြန်ပြင်မည်
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const newCode = Math.floor(100000 + Math.random() * 900000).toString();
-                      setSignupDevCode(newCode);
-                      setSignupOtp(newCode);
-                    }}
-                    className="text-cyan-400 hover:text-cyan-300 transition text-[11px]"
-                  >
-                    ကုဒ်ပြန်ပို့မည်
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full py-2.5 bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white font-bold text-xs rounded-xl shadow-lg shadow-blue-500/20 transition flex items-center justify-center gap-1.5 mt-2 disabled:opacity-50"
+            >
+              {loading ? (
+                <>
+                  <RotateCw size={14} className="animate-spin" />
+                  <span>ဖွင့်လှစ်နေပါသည်...</span>
+                </>
+              ) : (
+                <>
+                  <UserPlus size={14} />
+                  <span>အကောင့်အသစ် ဖွင့်မည်</span>
+                </>
+              )}
+            </button>
+          </form>
         )}
 
-        {/* Minimal APK download button */}
         <div className="pt-2 text-center">
           <a
             href="/download/apk"
@@ -615,7 +456,6 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
         </div>
       </div>
 
-      {/* Forgot Password Modal */}
       {isForgotModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-700/70 rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl relative text-xs">
@@ -647,9 +487,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
             {forgotStep === 1 ? (
               <form onSubmit={handleRequestForgotOtp} className="space-y-3.5">
                 <div>
-                  <label className="block text-slate-300 font-medium mb-1">
-                    Email သို့မဟုတ် Phone နံပါတ်
-                  </label>
+                  <label className="block text-slate-300 font-medium mb-1">Email သို့မဟုတ် Phone နံပါတ်</label>
                   <input
                     type="text"
                     required
@@ -671,24 +509,20 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
             ) : (
               <form onSubmit={handleVerifyForgotReset} className="space-y-3.5">
                 <div>
-                  <label className="block text-slate-300 font-medium mb-1">
-                    ၆ လုံးပါ OTP ကုဒ်
-                  </label>
+                  <label className="block text-slate-300 font-medium mb-1">၆ လုံးပါ OTP ကုဒ်</label>
                   <input
                     type="text"
                     required
                     maxLength={6}
                     value={forgotCode}
                     onChange={(e) => setForgotCode(e.target.value)}
-                    placeholder="123456"
+                    placeholder="••••••"
                     className="w-full bg-slate-800/80 border border-slate-700 rounded-xl px-3 py-2 text-center text-lg font-mono font-bold tracking-widest text-cyan-300 focus:outline-none focus:border-cyan-400"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-slate-300 font-medium mb-1">
-                    စကားဝှက် အသစ်
-                  </label>
+                  <label className="block text-slate-300 font-medium mb-1">စကားဝှက် အသစ်</label>
                   <input
                     type="password"
                     required

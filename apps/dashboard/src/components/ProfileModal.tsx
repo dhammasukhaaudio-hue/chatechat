@@ -14,6 +14,7 @@ import {
   Check,
 } from 'lucide-react';
 import { getApiBaseUrl } from '../lib/api-config';
+import { authFetch } from '../lib/auth-fetch';
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -80,7 +81,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleSaveInfo = (e: React.FormEvent) => {
+  const handleSaveInfo = async (e: React.FormEvent) => {
     e.preventDefault();
     const updated = {
       ...currentUser,
@@ -89,6 +90,23 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       status,
       telegramUsername,
     };
+    try {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/auth/update-profile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: currentUser?.id,
+          name,
+          phone,
+          status,
+          telegramUsername,
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json?.success && json.user) {
+        Object.assign(updated, json.user);
+      }
+    } catch {}
     try {
       localStorage.setItem('chatechat_agent_session', JSON.stringify(updated));
     } catch {}
@@ -126,7 +144,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
     setPwdLoading(true);
     try {
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/change-password`, {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/auth/change-password`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

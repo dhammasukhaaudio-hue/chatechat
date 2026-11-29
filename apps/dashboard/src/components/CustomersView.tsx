@@ -1,17 +1,45 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Customer } from '../types';
 import { ChannelBadge } from './ChannelBadge';
-import { Search, Plus, Phone, MapPin, Tag, ShoppingBag, Edit, UserCheck } from 'lucide-react';
+import { Search, Plus, Phone, MapPin, X } from 'lucide-react';
+import { getApiBaseUrl } from '../lib/api-config';
+import { authFetch } from '../lib/auth-fetch';
 
 interface CustomersViewProps {
   customers: Customer[];
   lang: 'my' | 'en';
+  organizationId?: string;
+  onCustomerCreated?: (customer: Customer) => void;
 }
 
-export const CustomersView: React.FC<CustomersViewProps> = ({ customers, lang }) => {
+export const CustomersView: React.FC<CustomersViewProps> = ({
+  customers,
+  lang,
+  organizationId,
+  onCustomerCreated,
+}) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedTag, setSelectedTag] = useState<string>('all');
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(customers[0] || null);
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newPhone, setNewPhone] = useState('');
+  const [newCity, setNewCity] = useState('');
+  const [newAddress, setNewAddress] = useState('');
+  const [newTag, setNewTag] = useState('New Customer');
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!selectedCustomer && customers.length > 0) {
+      setSelectedCustomer(customers[0]);
+    } else if (selectedCustomer) {
+      const updatedMatch = customers.find((c) => c.id === selectedCustomer.id);
+      if (updatedMatch && updatedMatch !== selectedCustomer) {
+        setSelectedCustomer(updatedMatch);
+      }
+    }
+  }, [customers]);
 
   const isMy = lang === 'my';
 
@@ -21,9 +49,51 @@ export const CustomersView: React.FC<CustomersViewProps> = ({ customers, lang })
       (c.phone && c.phone.includes(searchTerm)) ||
       (c.address && c.address.toLowerCase().includes(searchTerm.toLowerCase()));
 
-    const matchesTag = selectedTag === 'all' || c.tags.includes(selectedTag);
+    const tags = Array.isArray(c.tags) ? c.tags : [];
+    const matchesTag = selectedTag === 'all' || tags.includes(selectedTag);
     return matchesSearch && matchesTag;
   });
+
+  const handleCreateCustomer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newName.trim()) {
+      setSaveError(isMy ? 'ဝယ်သူအမည် ထည့်သွင်းပါ' : 'Customer name is required');
+      return;
+    }
+    setIsSaving(true);
+    setSaveError(null);
+    try {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/chat/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          organizationId,
+          name: newName.trim(),
+          phone: newPhone.trim(),
+          city: newCity.trim(),
+          address: newAddress.trim(),
+          tags: [newTag],
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Failed to add customer');
+      }
+      if (json.data) {
+        onCustomerCreated?.(json.data);
+        setSelectedCustomer(json.data);
+      }
+      setNewName('');
+      setNewPhone('');
+      setNewCity('');
+      setNewAddress('');
+      setShowAddModal(false);
+    } catch (err: any) {
+      setSaveError(err?.message || 'Could not save customer');
+    } finally {
+      setIsSaving(false);
+    }
+  };
 
   return (
     <div className="flex-1 bg-slate-50 flex overflow-hidden">
@@ -42,7 +112,14 @@ export const CustomersView: React.FC<CustomersViewProps> = ({ customers, lang })
             </p>
           </div>
 
-          <button className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center gap-2 shadow-sm transition-colors self-start md:self-auto">
+          <button
+            type="button"
+            onClick={() => {
+              setSaveError(null);
+              setShowAddModal(true);
+            }}
+            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center gap-2 shadow-sm transition-colors self-start md:self-auto"
+          >
             <Plus size={16} />
             <span>{isMy ? 'ဝယ်သူအသစ် ထည့်သွင်းရန်' : 'Add New Customer'}</span>
           </button>
@@ -108,8 +185,8 @@ export const CustomersView: React.FC<CustomersViewProps> = ({ customers, lang })
                       </div>
                       <div>
                         <div className="font-semibold text-slate-900">{c.name || 'ဧည့်သည်ဝယ်သူ'}</div>
-                        <div className="flex gap-1 mt-0.5">
-                          {c.tags.map((t) => (
+                        <div className="flex gap-1 mt-0.5 flex-wrap">
+                          {(Array.isArray(c.tags) ? c.tags : []).map((t) => (
                             <span key={t} className="text-[10px] bg-slate-100 text-slate-600 px-1.5 py-0.2 rounded">
                               {t}
                             </span>
@@ -294,6 +371,118 @@ export const CustomersView: React.FC<CustomersViewProps> = ({ customers, lang })
             </div>
           </div>
         </>
+      )}
+
+      {showAddModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h2 className="text-sm font-bold text-slate-900">
+                {isMy ? 'ဝယ်သူအသစ် ထည့်သွင်းရန်' : 'Add New Customer'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowAddModal(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {saveError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs">
+                {saveError}
+              </div>
+            )}
+
+            <form onSubmit={handleCreateCustomer} className="space-y-3 text-xs">
+              <div>
+                <label className="block text-slate-600 font-semibold mb-1">
+                  {isMy ? 'ဝယ်သူအမည် *' : 'Customer Name *'}
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder="ဥပမာ: မမေသူ"
+                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 font-semibold mb-1">
+                    {isMy ? 'ဖုန်းနံပါတ်' : 'Phone'}
+                  </label>
+                  <input
+                    type="text"
+                    value={newPhone}
+                    onChange={(e) => setNewPhone(e.target.value)}
+                    placeholder="09xxxxxxxxx"
+                    className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-blue-500 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-600 font-semibold mb-1">
+                    {isMy ? 'မြို့/မြို့နယ်' : 'City / Township'}
+                  </label>
+                  <input
+                    type="text"
+                    value={newCity}
+                    onChange={(e) => setNewCity(e.target.value)}
+                    placeholder="ရန်ကုန်"
+                    className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-blue-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-600 font-semibold mb-1">
+                  {isMy ? 'ပို့ဆောင်ရမည့် လိပ်စာ' : 'Delivery Address'}
+                </label>
+                <input
+                  type="text"
+                  value={newAddress}
+                  onChange={(e) => setNewAddress(e.target.value)}
+                  placeholder="လိပ်စာအပြည့်အစုံ"
+                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-slate-600 font-semibold mb-1">Tag</label>
+                <select
+                  value={newTag}
+                  onChange={(e) => setNewTag(e.target.value)}
+                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-blue-500"
+                >
+                  <option value="New Customer">New Customer</option>
+                  <option value="VIP">VIP</option>
+                  <option value="KPay Regular">KPay Regular</option>
+                  <option value="Wholesale">Wholesale</option>
+                </select>
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddModal(false)}
+                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold"
+                >
+                  {isMy ? 'မလုပ်တော့ပါ' : 'Cancel'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSaving}
+                  className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold disabled:opacity-50"
+                >
+                  {isSaving ? (isMy ? 'သိမ်းနေသည်...' : 'Saving...') : isMy ? 'သိမ်းဆည်းမည်' : 'Save Customer'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
     </div>
   );

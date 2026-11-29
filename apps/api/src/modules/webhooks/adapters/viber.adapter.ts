@@ -14,9 +14,15 @@ export class ViberAdapter implements IChannelAdapter {
     credentials: Record<string, any>
   ): boolean {
     const signature = headers['x-viber-content-signature'] as string;
-    const authToken = credentials.authToken;
+    const authToken = credentials.authToken || process.env.VIBER_AUTH_TOKEN;
 
-    if (!authToken) return true;
+    if (!authToken) {
+      if (process.env.NODE_ENV === 'production' && process.env.ALLOW_UNSIGNED_WEBHOOKS !== 'true') {
+        console.warn('⚠️ [SECURITY] Rejecting unsigned Viber webhook: missing authToken');
+        return false;
+      }
+      return true;
+    }
     if (!signature) return false;
 
     const bodyString = typeof rawBody === 'string' ? rawBody : rawBody.toString('utf8');

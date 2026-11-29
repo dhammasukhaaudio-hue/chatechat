@@ -3,147 +3,166 @@ import { prisma } from '@chatechat/database';
 import { OutboundService } from './outbound.service';
 import { SubscriptionQuotaService } from '../subscriptions/quota.service';
 import { SOCKET_EVENTS } from '@chatechat/shared-types';
+import { AuthTokenPayload, isSystemAdmin, requireAuth, resolveAuthorizedOrgId } from '../auth/jwt.service';
+import { chatRepository } from './chat-repository.service';
+import { telegramPollingService } from '../webhooks/telegram-polling.service';
 
 export const chatRouter = Router();
 
+chatRouter.use(requireAuth);
+
+async function assertConvOrgAccess(convId: string, authUser: AuthTokenPayload): Promise<{ allowed: boolean; conv?: any }> {
+  const conv = await prisma.conversation
+    .findUnique({ where: { id: convId }, select: { id: true, organizationId: true } })
+    .catch(() => null);
+  if (!conv) return { allowed: true, conv: null };
+  if (!isSystemAdmin(authUser) && conv.organizationId.toLowerCase() !== authUser.organizationId.toLowerCase()) {
+    return { allowed: false, conv };
+  }
+  return { allowed: true, conv };
+}
+
 /**
- * 1. GET /api/v1/conversations
- * Fetch conversation list for organization
+ * 1. GET /api/v1/chat/conversations (Cursor Paginated)
  */
 chatRouter.get('/conversations', async (req: Request, res: Response) => {
-  const orgId = (req.query.organizationId as string) || 'default-org-id';
-  const filter = (req.query.filter as string) || 'all'; // all, unassigned, mine, resolved
-  const agentId = req.query.agentId as string;
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const orgId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
+  const filter = (req.query.filter as string) || 'all';
+  const agentId = req.query.agentId as string | undefined;
+  const search = req.query.search as string | undefined;
+  const cursor = req.query.cursor as string | undefined;
+  const limit = req.query.limit ? Number(req.query.limit) : 30;
 
   try {
-    const whereClause: any = { organizationId: orgId };
-
-    if (filter === 'unassigned') {
-      whereClause.status = 'UNASSIGNED';
-      whereClause.assignedAgentId = null;
-    } else if (filter === 'mine' && agentId) {
-      whereClause.assignedAgentId = agentId;
-      whereClause.status = { not: 'RESOLVED' };
-    } else if (filter === 'resolved') {
-      whereClause.status = 'RESOLVED';
-    } else {
-      // 'all' excludes archived/closed unless specified
-      whereClause.status = { not: 'CLOSED' };
-    }
-
-    const conversations = await prisma.conversation.findMany({
-      where: whereClause,
-      include: {
-        customer: {
-          include: {
-            identities: true,
-          },
-        },
-        channelConnection: true,
-        assignedAgent: {
-          select: { id: true, name: true, avatarUrl: true },
-        },
-      },
-      orderBy: { lastMessageAt: 'desc' },
-      take: 50,
+    const result = await chatRepository.listConversations({
+      organizationId: orgId,
+      filter,
+      agentId,
+      search,
+      cursor,
+      limit,
     });
-
-    res.json({ success: true, data: conversations });
+    return res.json({ success: true, ...result });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 });
 
 /**
- * 2. GET /api/v1/conversations/:id/messages
- * Fetch message stream for an active chat
+ * 2. GET /api/v1/chat/conversations/:id/messages (Cursor Paginated)
  */
 chatRouter.get('/conversations/:id/messages', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
   const { id } = req.params;
+  const cursor = req.query.cursor as string | undefined;
+  const limit = req.query.limit ? Number(req.query.limit) : 40;
 
   try {
-    const messages = await prisma.message.findMany({
-      where: { conversationId: id },
-      include: {
-        agent: {
-          select: { id: true, name: true, avatarUrl: true },
-        },
-      },
-      orderBy: { createdAt: 'asc' },
+    const result = await chatRepository.listMessages({
+      conversationId: id,
+      organizationId: isSystemAdmin(authUser) ? undefined : authUser.organizationId,
+      cursor,
+      limit,
     });
 
-    // Mark conversation unreadCount to 0
-    await prisma.conversation.update({
-      where: { id },
-      data: { unreadCount: 0 },
-    });
+    if (result.forbidden) {
+      return res.status(403).json({ success: false, error: 'Forbidden conversation access' });
+    }
 
-    res.json({ success: true, data: messages });
+    if (!cursor) {
+      await chatRepository.markConversationRead(id);
+    }
+
+    return res.json({ success: true, data: result.data, nextCursor: result.nextCursor, hasMore: result.hasMore });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 });
 
 /**
- * 3. POST /api/v1/conversations/:id/messages
- * Send message (Agent Reply or Internal Note)
+ * 3. POST /api/v1/chat/conversations/:id/messages
  */
 chatRouter.post('/conversations/:id/messages', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
   const { id } = req.params;
-  const { content, type, isInternal, mediaUrl, agentId, agentName } = req.body;
+  const { content, type, isInternal, mediaUrl, agentId, agentName } = req.body || {};
+
+  const access = await assertConvOrgAccess(id, authUser);
+  if (!access.allowed) {
+    return res.status(403).json({ success: false, error: 'Forbidden conversation access' });
+  }
 
   try {
-    // If it's an internal note, don't dispatch to customer's social channel
     if (isInternal) {
+      let validSenderId: string | null = null;
+      const candidateId = agentId || authUser.userId;
+      if (candidateId) {
+        const u = await prisma.user.findUnique({ where: { id: candidateId }, select: { id: true } }).catch(() => null);
+        if (u) validSenderId = u.id;
+      }
+
       const note = await prisma.message.create({
         data: {
           conversationId: id,
           senderType: 'AGENT',
-          senderId: agentId || null,
-          senderName: agentName || 'Agent Note',
+          senderId: validSenderId,
+          senderName: agentName || authUser.name || 'Agent Note',
           type: 'NOTE',
           content,
+          mediaUrl: mediaUrl || null,
           isInternal: true,
         },
       });
 
       const socketEmitter = (req as any).socketEmitter;
-      if (socketEmitter) {
-        socketEmitter(SOCKET_EVENTS.OUTGOING_MESSAGE, `conv:${id}`, { message: note, conversationId: id });
+      if (socketEmitter && access.conv?.organizationId) {
+        socketEmitter(SOCKET_EVENTS.OUTGOING_MESSAGE, `org:${access.conv.organizationId.toLowerCase()}`, {
+          message: note,
+          conversationId: id,
+        });
       }
 
       return res.json({ success: true, data: note });
     }
 
-    // Standard customer reply dispatched to Facebook/Viber/Telegram/TikTok
     const saved = await OutboundService.dispatchOutboundMessage(
       id,
-      { type: 'AGENT', id: agentId, name: agentName || 'Customer Support' },
+      { type: 'AGENT', id: agentId || authUser.userId, name: agentName || authUser.name || 'Customer Support' },
       content,
       type || 'TEXT',
       mediaUrl,
       (req as any).socketEmitter
     );
 
-    res.json({ success: true, data: saved });
+    return res.json({ success: true, data: saved });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 });
 
 /**
- * 4. POST /api/v1/conversations/:id/assign
- * Assign or transfer chat to an agent
+ * 4. POST /api/v1/chat/conversations/:id/assign
  */
 chatRouter.post('/conversations/:id/assign', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
   const { id } = req.params;
-  const { agentId } = req.body;
+  const { agentId } = req.body || {};
+
+  const access = await assertConvOrgAccess(id, authUser);
+  if (!access.allowed) {
+    return res.status(403).json({ success: false, error: 'Forbidden conversation access' });
+  }
 
   try {
     const updated = await prisma.conversation.update({
       where: { id },
       data: {
-        assignedAgentId: agentId,
+        assignedAgentId: agentId || authUser.userId,
         status: 'ACTIVE',
         handoverStatus: 'TRANSFERRED_TO_AGENT',
       },
@@ -154,24 +173,28 @@ chatRouter.post('/conversations/:id/assign', async (req: Request, res: Response)
 
     const socketEmitter = (req as any).socketEmitter;
     if (socketEmitter) {
-      socketEmitter(SOCKET_EVENTS.CONVERSATION_ASSIGNED, `org:${updated.organizationId}`, {
+      socketEmitter(SOCKET_EVENTS.CONVERSATION_ASSIGNED, `org:${updated.organizationId.toLowerCase()}`, {
         conversationId: id,
         assignedAgent: updated.assignedAgent,
       });
     }
 
-    res.json({ success: true, data: updated });
+    return res.json({ success: true, data: updated });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 });
 
 /**
- * 5. POST /api/v1/conversations/:id/resolve
- * Mark conversation as resolved
+ * 5. POST /api/v1/chat/conversations/:id/resolve | reopen | mark-read
  */
 chatRouter.post('/conversations/:id/resolve', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
   const { id } = req.params;
+  const access = await assertConvOrgAccess(id, authUser);
+  if (!access.allowed) {
+    return res.status(403).json({ success: false, error: 'Forbidden conversation access' });
+  }
 
   try {
     const resolved = await prisma.conversation.update({
@@ -179,55 +202,153 @@ chatRouter.post('/conversations/:id/resolve', async (req: Request, res: Response
       data: {
         status: 'RESOLVED',
         handoverStatus: 'RESOLVED',
+        unreadCount: 0,
         closedAt: new Date(),
       },
     });
 
     const socketEmitter = (req as any).socketEmitter;
     if (socketEmitter) {
-      socketEmitter(SOCKET_EVENTS.CONVERSATION_RESOLVED, `org:${resolved.organizationId}`, {
+      socketEmitter(SOCKET_EVENTS.CONVERSATION_RESOLVED, `org:${resolved.organizationId.toLowerCase()}`, {
         conversationId: id,
       });
     }
 
-    res.json({ success: true, data: resolved });
+    return res.json({ success: true, data: resolved });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 });
 
+chatRouter.post('/conversations/:id/reopen', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { id } = req.params;
+  const access = await assertConvOrgAccess(id, authUser);
+  if (!access.allowed) {
+    return res.status(403).json({ success: false, error: 'Forbidden conversation access' });
+  }
+
+  try {
+    await chatRepository.setConversationStatus(id, 'ACTIVE');
+    return res.json({ success: true, id, status: 'ACTIVE' });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+chatRouter.post('/conversations/:id/mark-read', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { id } = req.params;
+  const access = await assertConvOrgAccess(id, authUser);
+  if (!access.allowed) {
+    return res.status(403).json({ success: false, error: 'Forbidden conversation access' });
+  }
+
+  await chatRepository.markConversationRead(id);
+  return res.json({ success: true, id });
+});
+
 /**
- * 5b. POST /api/v1/chat/conversations/:id/delete & DELETE /api/v1/chat/conversations/:id
- * Delete a conversation and its messages
+ * 5b. Delete a conversation and its messages
  */
 chatRouter.post('/conversations/:id/delete', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
   const { id } = req.params;
-  try {
-    await prisma.message.deleteMany({ where: { conversationId: id } }).catch(() => {});
-    await prisma.conversation.deleteMany({ where: { id } }).catch(() => {});
-    return res.json({ success: true, id });
-  } catch (error: any) {
-    return res.json({ success: true, id });
+  const access = await assertConvOrgAccess(id, authUser);
+  if (!access.allowed) {
+    return res.status(403).json({ success: false, error: 'Forbidden conversation access' });
   }
+  await chatRepository.deleteConversation(id, isSystemAdmin(authUser) ? undefined : authUser.organizationId);
+  return res.json({ success: true, id });
 });
 
 chatRouter.delete('/conversations/:id', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
   const { id } = req.params;
+  const access = await assertConvOrgAccess(id, authUser);
+  if (!access.allowed) {
+    return res.status(403).json({ success: false, error: 'Forbidden conversation access' });
+  }
+  await chatRepository.deleteConversation(id, isSystemAdmin(authUser) ? undefined : authUser.organizationId);
+  return res.json({ success: true, id });
+});
+
+/**
+ * 6. Customer CRM CRUD Routes
+ */
+chatRouter.get('/customers', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const orgId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
   try {
-    await prisma.message.deleteMany({ where: { conversationId: id } }).catch(() => {});
-    await prisma.conversation.deleteMany({ where: { id } }).catch(() => {});
-    return res.json({ success: true, id });
+    const customers = await chatRepository.listCustomers(orgId, {
+      search: req.query.search as string | undefined,
+      tag: req.query.tag as string | undefined,
+    });
+    return res.json({ success: true, data: customers });
   } catch (error: any) {
-    return res.json({ success: true, id });
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+chatRouter.post('/customers', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { organizationId: reqOrg, name, phone, address, city, notes, tags } = req.body || {};
+  const orgId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+  if (!name || !String(name).trim()) {
+    return res.status(400).json({ success: false, error: 'Customer name is required' });
+  }
+
+  try {
+    const created = await chatRepository.createCustomer(orgId, {
+      name: String(name),
+      phone,
+      address,
+      city,
+      notes,
+      tags,
+    });
+    return res.status(201).json({ success: true, data: created });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+chatRouter.patch('/customers/:id', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { id } = req.params;
+  const { organizationId: reqOrg, name, phone, address, city, notes, tags } = req.body || {};
+  const orgId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
+  try {
+    const updated = await chatRepository.updateCustomer(orgId, id, { name, phone, address, city, notes, tags });
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'Customer not found' });
+    }
+    return res.json({ success: true, data: updated });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
   }
 });
 
 /**
- * 6. GET /api/v1/canned-responses
- * Fetch Burmese shortcuts (/kpay, /deli, /price)
+ * 7. GET /api/v1/chat/canned-responses
  */
 chatRouter.get('/canned-responses', async (req: Request, res: Response) => {
-  const orgId = (req.query.organizationId as string) || 'default-org-id';
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const orgId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
 
   try {
     let responses = await prisma.cannedResponse.findMany({
@@ -235,7 +356,6 @@ chatRouter.get('/canned-responses', async (req: Request, res: Response) => {
       orderBy: { shortcut: 'asc' },
     });
 
-    // Provide default Myanmar eCommerce canned responses if none created yet
     if (responses.length === 0) {
       responses = [
         {
@@ -291,40 +411,59 @@ chatRouter.get('/canned-responses', async (req: Request, res: Response) => {
       ];
     }
 
-    res.json({ success: true, data: responses });
+    return res.json({ success: true, data: responses });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 });
 
 /**
- * 7. GET /api/v1/channels/quota
- * Fetch Subscription tier and connected channels quota
+ * 8. GET /api/v1/chat/channels/quota (Live DB + Active Telegram Status)
  */
 chatRouter.get('/channels/quota', async (req: Request, res: Response) => {
-  const orgId = (req.query.organizationId as string) || 'default-org-id';
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const orgId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
 
   try {
     const details = await SubscriptionQuotaService.getSubscriptionDetails(orgId);
     const channels = await prisma.channelConnection.findMany({
       where: { organizationId: orgId },
+      select: {
+        id: true,
+        channelType: true,
+        accountName: true,
+        identifier: true,
+        isActive: true,
+        syncStatus: true,
+      },
     });
 
-    res.json({
+    const tgStatus = telegramPollingService.getStatus(orgId);
+    const activeDbChannels = channels.filter((c: any) => c.isActive && c.channelType !== 'WEB_WIDGET');
+    const hasTgInDb = activeDbChannels.some((c: any) => c.channelType === 'TELEGRAM');
+    const effectiveActiveCount = activeDbChannels.length + (tgStatus.isActive && !hasTgInDb ? 1 : 0);
+
+    return res.json({
       success: true,
       data: {
         ...details,
+        activeChannelsCount: effectiveActiveCount,
+        remainingSlots: Math.max(0, details.maxChannels - effectiveActiveCount),
         channels,
       },
     });
-  } catch (error: any) {
-    // If not found, return default mock state for initial preview
-    res.json({
+  } catch {
+    const tgStatus = telegramPollingService.getStatus(orgId);
+    const activeCount = tgStatus.isActive ? 1 : 0;
+    return res.json({
       success: true,
       data: {
         maxChannels: 3,
-        activeChannelsCount: 2,
-        remainingSlots: 1,
+        activeChannelsCount: activeCount,
+        remainingSlots: Math.max(0, 3 - activeCount),
         planConfig: {
           tier: 'TIER_3_CHANNELS',
           name: '3 Channels Pro Plan',
@@ -332,10 +471,14 @@ chatRouter.get('/channels/quota', async (req: Request, res: Response) => {
           maxChannels: 3,
         },
         channels: [
-          { channelType: 'MESSENGER', accountName: 'Royal Shop Page', isActive: true },
-          { channelType: 'TELEGRAM', accountName: '@RoyalShopBot', isActive: true },
-          { channelType: 'VIBER', accountName: 'Royal Viber Public', isActive: false },
-          { channelType: 'TIKTOK', accountName: '@royalshop_myanmar', isActive: false },
+          {
+            channelType: 'TELEGRAM',
+            accountName: tgStatus.botUsername || 'Telegram Bot API',
+            isActive: tgStatus.isActive,
+          },
+          { channelType: 'MESSENGER', accountName: 'Facebook Messenger', isActive: false },
+          { channelType: 'VIBER', accountName: 'Viber Business & Bot', isActive: false },
+          { channelType: 'TIKTOK', accountName: 'TikTok Direct Messages', isActive: false },
         ],
       },
     });

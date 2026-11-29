@@ -71,23 +71,6 @@ export function getAdminPortalHtml(): string {
         </p>
       </div>
 
-      <!-- Credential Notice Helper -->
-      <div class="mb-5 p-3.5 rounded-xl bg-slate-850 border border-slate-800 text-xs text-slate-300 space-y-2">
-        <div class="flex items-center justify-between">
-          <div class="flex items-center gap-1.5 text-brand-400 font-semibold">
-            <i class="fa-solid fa-key text-[11px]"></i>
-            <span>Backend Admin Credentials:</span>
-          </div>
-          <button type="button" onclick="fillAdminPreset()" class="px-2 py-0.5 bg-brand-500/20 hover:bg-brand-500/30 text-brand-300 border border-brand-500/40 rounded text-[10px] font-bold transition">
-            ⚡ 1-Click Fill
-          </button>
-        </div>
-        <div class="flex justify-between font-mono text-[11px] text-slate-400 pt-0.5">
-          <span>Username: <strong class="text-white">admin</strong></span>
-          <span>Password: <strong class="text-emerald-400">Admin!123</strong></span>
-        </div>
-      </div>
-
       <div id="login-error-alert" class="hidden mb-4 p-3 rounded-xl bg-rose-950/60 border border-rose-500/40 text-rose-300 text-xs flex items-start gap-2">
         <i class="fa-solid fa-circle-exclamation text-rose-400 mt-0.5"></i>
         <span id="login-error-text">စကားဝှက် မှားယွင်းနေပါသည်။</span>
@@ -95,12 +78,12 @@ export function getAdminPortalHtml(): string {
 
       <form id="admin-login-form" onsubmit="handleAdminLogin(event)" class="space-y-4 text-xs">
         <div>
-          <label class="block font-semibold text-slate-300 mb-1.5">Admin Username</label>
+          <label class="block font-semibold text-slate-300 mb-1.5">Admin Username / Email</label>
           <div class="relative">
             <span class="absolute inset-y-0 left-0 pl-3 flex items-center text-slate-500">
               <i class="fa-solid fa-user-shield"></i>
             </span>
-            <input type="text" id="admin-username" required value="admin" placeholder="admin" class="w-full bg-slate-800/90 border border-slate-700 rounded-xl pl-9 pr-3 py-2.5 text-white focus:outline-none focus:border-brand-500 font-mono transition">
+            <input type="text" id="admin-username" required value="" placeholder="admin@chatechat.com" class="w-full bg-slate-800/90 border border-slate-700 rounded-xl pl-9 pr-3 py-2.5 text-white focus:outline-none focus:border-brand-500 font-mono transition">
           </div>
         </div>
 
@@ -110,7 +93,7 @@ export function getAdminPortalHtml(): string {
             <span class="absolute inset-y-0 left-0 pl-3 flex items-center text-slate-500">
               <i class="fa-solid fa-lock"></i>
             </span>
-            <input type="password" id="admin-password" required value="Admin!123" placeholder="Admin!123" class="w-full bg-slate-800/90 border border-slate-700 rounded-xl pl-9 pr-3 py-2.5 text-white focus:outline-none focus:border-brand-500 font-mono transition">
+            <input type="password" id="admin-password" required value="" placeholder="••••••••" class="w-full bg-slate-800/90 border border-slate-700 rounded-xl pl-9 pr-3 py-2.5 text-white focus:outline-none focus:border-brand-500 font-mono transition">
           </div>
         </div>
 
@@ -873,31 +856,52 @@ export function getAdminPortalHtml(): string {
     let currentTab = 'payments';
     let socket = null;
 
+    function getAdminToken() {
+      return localStorage.getItem('chatechat_admin_token') || sessionStorage.getItem('chatechat_admin_token') || '';
+    }
+
+    async function adminFetch(url, options) {
+      const opts = options ? { ...options } : {};
+      const headers = new Headers(opts.headers || {});
+      const token = getAdminToken();
+      if (token && !headers.has('Authorization')) {
+        headers.set('Authorization', 'Bearer ' + token);
+      }
+      opts.headers = headers;
+      const res = await fetch(url, opts);
+      if (res.status === 401) {
+        localStorage.removeItem('chatechat_admin_token');
+        sessionStorage.removeItem('chatechat_admin_token');
+        if (socket) {
+          socket.disconnect();
+          socket = null;
+        }
+        checkAdminAuth();
+      }
+      return res;
+    }
+
     // Check Authentication on Page Load
     window.addEventListener('DOMContentLoaded', () => {
       checkAdminAuth();
     });
 
     function checkAdminAuth() {
-      const token = localStorage.getItem('chatechat_admin_token') || sessionStorage.getItem('chatechat_admin_token');
+      const token = getAdminToken();
       const loginView = document.getElementById('admin-login-view');
       const dashboardView = document.getElementById('admin-dashboard-view');
 
-      if (token) {
+      // Enforce real JWT token format (header.payload.signature)
+      if (token && token.split('.').length === 3) {
         loginView.classList.add('hidden');
         dashboardView.classList.remove('hidden');
         initDashboard();
       } else {
+        localStorage.removeItem('chatechat_admin_token');
+        sessionStorage.removeItem('chatechat_admin_token');
         loginView.classList.remove('hidden');
         dashboardView.classList.add('hidden');
       }
-    }
-
-    function fillAdminPreset() {
-      document.getElementById('admin-username').value = 'admin';
-      document.getElementById('admin-password').value = 'Admin!123';
-      const form = document.getElementById('admin-login-form');
-      if (form) form.requestSubmit ? form.requestSubmit() : form.submit();
     }
 
     async function handleAdminLogin(e) {
@@ -914,31 +918,6 @@ export function getAdminPortalHtml(): string {
         submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>စစ်ဆေးနေပါသည်...</span>';
       }
 
-      const cleanUser = usernameInput.toLowerCase();
-      const cleanPass = passwordInput;
-
-      // Immediate credential validation for admin / Admin!123
-      const isOfficialAdmin = (cleanUser === 'admin' || cleanUser === 'admin@chatechat.com' || cleanUser === 'michael' || cleanUser === 'michael@chatechat.com') && cleanPass === 'Admin!123';
-
-      if (isOfficialAdmin) {
-        localStorage.setItem('chatechat_admin_token', 'admin_session_valid_' + Date.now());
-        sessionStorage.setItem('chatechat_admin_token', 'admin_session_valid_' + Date.now());
-        localStorage.setItem('chatechat_admin_role', 'SUPER_ADMIN');
-        localStorage.setItem('chatechat_admin_user', JSON.stringify({ id: 'admin_root', name: 'Michael (Super Admin & Owner)', role: 'SUPER_ADMIN' }));
-        checkAdminAuth();
-
-        // Background server sync
-        try {
-          fetch('/api/v1/auth/admin/login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ username: usernameInput, password: passwordInput })
-          });
-        } catch (e) {}
-        return;
-      }
-
-      // Try server API check
       try {
         const res = await fetch('/api/v1/auth/admin/login', {
           method: 'POST',
@@ -947,17 +926,18 @@ export function getAdminPortalHtml(): string {
         });
         const data = await res.json();
 
-        if (data.success && data.token) {
+        if (res.ok && data.success && data.token) {
           localStorage.setItem('chatechat_admin_token', data.token);
-          localStorage.setItem('chatechat_admin_role', data.admin?.role || 'SUPER_ADMIN');
-          localStorage.setItem('chatechat_admin_user', JSON.stringify(data.admin || { id: 'admin_root', name: 'Admin', role: 'SUPER_ADMIN' }));
+          sessionStorage.setItem('chatechat_admin_token', data.token);
+          localStorage.setItem('chatechat_admin_role', data.admin?.role || 'ADMIN');
+          localStorage.setItem('chatechat_admin_user', JSON.stringify(data.admin || { id: 'admin_root', name: 'Admin', role: 'ADMIN' }));
           checkAdminAuth();
         } else {
-          if (errorText) errorText.textContent = data.error || 'စကားဝှက် မှားယွင်းနေပါသည်။ Username: "admin" နှင့် Password: "Admin!123" ကို ထည့်သွင်းပါ';
+          if (errorText) errorText.textContent = data.error || 'စကားဝှက် သို့မဟုတ် Username မှားယွင်းနေပါသည်';
           if (errorAlert) errorAlert.classList.remove('hidden');
         }
       } catch (err) {
-        if (errorText) errorText.textContent = 'စကားဝှက် မှားယွင်းနေပါသည်။ Username: "admin" နှင့် Password: "Admin!123" ကို မှန်ကန်စွာ ထည့်သွင်းပါ';
+        if (errorText) errorText.textContent = 'Server နှင့် ချိတ်ဆက်မှု မအောင်မြင်ပါ';
         if (errorAlert) errorAlert.classList.remove('hidden');
       } finally {
         if (submitBtn) {
@@ -971,15 +951,19 @@ export function getAdminPortalHtml(): string {
       if (confirm('Admin Console မှ ထွက်ခွာမည် သေချာပါသလား?')) {
         localStorage.removeItem('chatechat_admin_token');
         sessionStorage.removeItem('chatechat_admin_token');
-        if (socket) socket.disconnect();
+        if (socket) {
+          socket.disconnect();
+          socket = null;
+        }
         checkAdminAuth();
       }
     }
 
     function initDashboard() {
-      // Connect Socket.io
+      // Connect Socket.io with JWT auth
       if (!socket && typeof io !== 'undefined') {
-        socket = io();
+        const token = getAdminToken();
+        socket = io({ auth: { token } });
         socket.on('connect', () => {
           console.log('⚡ Connected to ChateChat Admin Socket: ' + socket.id);
           socket.emit('agent:auth', { organizationId: 'org_royal', agentId: 'admin_backoffice' });
@@ -1040,7 +1024,7 @@ export function getAdminPortalHtml(): string {
 
       try {
         // 1. Fetch Stats
-        const statsRes = await fetch('/api/v1/admin/stats');
+        const statsRes = await adminFetch('/api/v1/admin/stats');
         if (statsRes.ok) {
           const statsJson = await statsRes.json();
           if (statsJson.success) {
@@ -1056,7 +1040,7 @@ export function getAdminPortalHtml(): string {
         }
 
         // 2. Fetch Ledger & Slips
-        const ledgerRes = await fetch('/api/v1/financial/ledger/org_royal');
+        const ledgerRes = await adminFetch('/api/v1/financial/ledger/org_royal');
         if (ledgerRes.ok) {
           const lJson = await ledgerRes.json();
           if (lJson.success) {
@@ -1068,7 +1052,7 @@ export function getAdminPortalHtml(): string {
         }
 
         // 3. Fetch Users
-        const usersRes = await fetch('/api/v1/admin/users');
+        const usersRes = await adminFetch('/api/v1/admin/users');
         if (usersRes.ok) {
           const uJson = await usersRes.json();
           if (uJson.success) {
@@ -1078,7 +1062,7 @@ export function getAdminPortalHtml(): string {
         }
 
         // 4. Fetch Delete Audit Logs
-        const logsRes = await fetch('/api/v1/admin/delete-logs');
+        const logsRes = await adminFetch('/api/v1/admin/delete-logs');
         if (logsRes.ok) {
           const logJson = await logsRes.json();
           if (logJson.success) {
@@ -1353,7 +1337,7 @@ export function getAdminPortalHtml(): string {
       const maxConcurrentChats = document.getElementById('new-user-chats').value;
 
       try {
-        const res = await fetch('/api/v1/admin/users', {
+        const res = await adminFetch('/api/v1/admin/users', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name, email, phone, role, userType, shopName, maxConcurrentChats }),
@@ -1375,7 +1359,7 @@ export function getAdminPortalHtml(): string {
       const user = rawUsers.find(u => u.id === id);
       if (!user) return;
       const nextStatus = user.status === 'ONLINE' ? 'OFFLINE' : 'ONLINE';
-      await fetch('/api/v1/admin/users/' + id, {
+      await adminFetch('/api/v1/admin/users/' + id, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: nextStatus }),
@@ -1384,10 +1368,10 @@ export function getAdminPortalHtml(): string {
     }
 
     async function promptResetPassword(id, name) {
-      const newPass = prompt(name + ' အတွက် စကားဝှက် အသစ် သတ်မှတ်ပေးပါ (ဥပမာ- Agent!123):', 'Agent!123');
+      const newPass = prompt(name + ' အတွက် စကားဝှက် အသစ် သတ်မှတ်ပေးပါ (အနည်းဆုံး ၆ လုံး):', '');
       if (!newPass || !newPass.trim()) return;
       try {
-        const res = await fetch('/api/v1/admin/users/' + id + '/reset-password', {
+        const res = await adminFetch('/api/v1/admin/users/' + id + '/reset-password', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ newPassword: newPass.trim() }),
@@ -1484,21 +1468,14 @@ export function getAdminPortalHtml(): string {
       btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>ဖျက်နေပါသည်...</span>';
 
       try {
-        const adminUser = JSON.parse(localStorage.getItem('chatechat_admin_user') || '{"id":"admin_root","name":"Michael (Super Admin)","role":"SUPER_ADMIN"}');
-        const res = await fetch('/api/v1/admin/users/' + pendingDeleteTarget.id, {
+        const res = await adminFetch('/api/v1/admin/users/' + pendingDeleteTarget.id, {
           method: 'DELETE',
           headers: {
             'Content-Type': 'application/json',
-            'x-actor-role': 'SUPER_ADMIN',
-            'x-actor-id': adminUser.id || 'admin_root',
-            'x-actor-name': adminUser.name || 'Michael (Super Admin)',
           },
           body: JSON.stringify({
             reason: reasonInput,
             cascade: true,
-            actorRole: 'SUPER_ADMIN',
-            actorId: adminUser.id || 'admin_root',
-            actorName: adminUser.name || 'Michael (Super Admin)',
           })
         });
 
@@ -1532,20 +1509,13 @@ export function getAdminPortalHtml(): string {
       btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>ဖျက်နေပါသည်...</span>';
 
       try {
-        const adminUser = JSON.parse(localStorage.getItem('chatechat_admin_user') || '{"id":"admin_root","name":"Michael (Super Admin)","role":"SUPER_ADMIN"}');
-        const res = await fetch('/api/v1/admin/users/' + pendingDeleteTarget.id, {
+        const res = await adminFetch('/api/v1/admin/users/' + pendingDeleteTarget.id, {
           method: 'DELETE',
           headers: {
             'Content-Type': 'application/json',
-            'x-actor-role': 'SUPER_ADMIN',
-            'x-actor-id': adminUser.id || 'admin_root',
-            'x-actor-name': adminUser.name || 'Michael (Super Admin)',
           },
           body: JSON.stringify({
             reason: reasonInput,
-            actorRole: 'SUPER_ADMIN',
-            actorId: adminUser.id || 'admin_root',
-            actorName: adminUser.name || 'Michael (Super Admin)',
           })
         });
 
@@ -1643,7 +1613,7 @@ export function getAdminPortalHtml(): string {
       resultBox.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-2xl text-brand-400 mb-2"></i><p class="text-xs text-slate-300">Security Pipeline စစ်ဆေးနေပါသည်...</p>';
 
       try {
-        const res = await fetch('/api/v1/financial/deposit/submit', {
+        const res = await adminFetch('/api/v1/financial/deposit/submit', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1705,10 +1675,10 @@ export function getAdminPortalHtml(): string {
     async function adminApproveSlip(slipId, approved) {
       if (!confirm(approved ? 'ဤငွေလွှဲစလစ်အား အတည်ပြုပြီး ငွေဖြည့်သွင်းမည်လား?' : 'ဤစလစ်အား ပယ်ဖျက်မည်လား?')) return;
       try {
-        const res = await fetch('/api/v1/financial/deposit/admin-approve', {
+        const res = await adminFetch('/api/v1/financial/deposit/admin-approve', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ slipId, approved, adminUserId: 'admin_michael' }),
+          body: JSON.stringify({ slipId, approved }),
         });
         const json = await res.json();
         if (json.success) {

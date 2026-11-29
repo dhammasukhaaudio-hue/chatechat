@@ -14,9 +14,15 @@ export class TikTokAdapter implements IChannelAdapter {
     credentials: Record<string, any>
   ): boolean {
     const signature = (headers['tiktok-signature'] || headers['x-tiktok-signature']) as string;
-    const clientSecret = credentials.clientSecret;
+    const clientSecret = credentials.clientSecret || process.env.TIKTOK_CLIENT_SECRET;
 
-    if (!clientSecret) return true;
+    if (!clientSecret) {
+      if (process.env.NODE_ENV === 'production' && process.env.ALLOW_UNSIGNED_WEBHOOKS !== 'true') {
+        console.warn('⚠️ [SECURITY] Rejecting unsigned TikTok webhook: missing clientSecret');
+        return false;
+      }
+      return true;
+    }
     if (!signature) return false;
 
     const bodyString = typeof rawBody === 'string' ? rawBody : rawBody.toString('utf8');

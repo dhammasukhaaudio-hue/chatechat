@@ -16,6 +16,8 @@ build/
 !.env.example
 
 # Sensitive Data Files (Dynamic Runtime State)
+apps/api/data/*.json
+apps/api/data/users.json
 apps/api/data/telegram-bot.json
 apps/api/data/telegram-chats.json
 

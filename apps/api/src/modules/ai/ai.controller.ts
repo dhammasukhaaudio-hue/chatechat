@@ -1,15 +1,23 @@
 import { Request, Response, Router } from 'express';
 import { prisma } from '@chatechat/database';
 import { GeminiService } from './gemini.service';
+import { AuthTokenPayload, requireAuth, resolveAuthorizedOrgId } from '../auth/jwt.service';
+import { chatRepository } from '../chat/chat-repository.service';
 
 export const aiRouter = Router();
 
+aiRouter.use(requireAuth);
+
 /**
  * 1. GET /api/v1/ai/config
- * Retrieve AI settings and grounded knowledge
+ * Retrieve AI settings and grounded knowledge for the authorized organization
  */
 aiRouter.get('/config', async (req: Request, res: Response) => {
-  const orgId = (req.query.organizationId as string) || 'default-org-id';
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const orgId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
 
   try {
     const aiConfig = await prisma.aiConfig.findUnique({
@@ -20,11 +28,11 @@ aiRouter.get('/config', async (req: Request, res: Response) => {
       where: { organizationId: orgId },
     });
 
-    res.json({
+    return res.json({
       success: true,
       data: {
         aiConfig: aiConfig || {
-          isEnabled: true,
+          isEnabled: false,
           model: 'gemini-2.5-flash',
           systemPrompt: 'သင်သည် မြန်မာအွန်လိုင်းဆိုင်၏ ဖော်ရွေသော AI အရောင်းလက်ထောက်ဖြစ်သည်။ ဝယ်သူမေးမြန်းသော ပစ္စည်းဈေးနှုန်း၊ ပို့ဆောင်ခနှင့် ငွေလွှဲအချက်အလက်များကို ယဉ်ကျေးသိမ်မွေ့စွာ ဖြေကြားပေးပါ။',
           temperature: 0.2,
@@ -34,7 +42,7 @@ aiRouter.get('/config', async (req: Request, res: Response) => {
           bankAccounts: {
             kpay: '09987654321 (ဒေါ်စုစုဝင်း)',
             wave: '09987654321 (ဒေါ်စုစုဝင်း)',
-            cbbank: '0123456789 (Royal Fashion Co., Ltd.)',
+            aya: '09987654321 (ဒေါ်စုစုဝင်း)',
           },
           deliveryRates: {
             yangon: '၂၅၀၀ ကျပ် (၁-၂ ရက်၊ COD ရရှိပါသည်)',
@@ -48,7 +56,7 @@ aiRouter.get('/config', async (req: Request, res: Response) => {
       },
     });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 });
 
@@ -57,31 +65,37 @@ aiRouter.get('/config', async (req: Request, res: Response) => {
  * Update AI assistant configuration
  */
 aiRouter.put('/config', async (req: Request, res: Response) => {
-  const { organizationId, isEnabled, model, systemPrompt, temperature, handoverKeywords } = req.body;
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { organizationId: reqOrg, isEnabled, model, systemPrompt, temperature, handoverKeywords } = req.body || {};
+  const organizationId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!organizationId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
 
   try {
+    await chatRepository.ensureOrganization(organizationId);
     const updated = await prisma.aiConfig.upsert({
       where: { organizationId },
       create: {
         organizationId,
-        isEnabled,
-        model,
+        isEnabled: !!isEnabled,
+        model: model || 'gemini-2.5-flash',
         systemPrompt,
-        temperature,
-        handoverKeywords,
+        temperature: temperature !== undefined ? Number(temperature) : 0.2,
+        handoverKeywords: Array.isArray(handoverKeywords) ? handoverKeywords : [],
       },
       update: {
-        isEnabled,
-        model,
-        systemPrompt,
-        temperature,
-        handoverKeywords,
+        ...(isEnabled !== undefined ? { isEnabled: !!isEnabled } : {}),
+        ...(model ? { model } : {}),
+        ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+        ...(temperature !== undefined ? { temperature: Number(temperature) } : {}),
+        ...(Array.isArray(handoverKeywords) ? { handoverKeywords } : {}),
       },
     });
 
-    res.json({ success: true, data: updated });
+    return res.json({ success: true, data: updated });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 });
 
@@ -90,27 +104,33 @@ aiRouter.put('/config', async (req: Request, res: Response) => {
  * Update grounded e-commerce knowledge (Bank Accounts, Delivery rates, FAQ)
  */
 aiRouter.put('/knowledge', async (req: Request, res: Response) => {
-  const { organizationId, bankAccounts, deliveryRates, standardFaq } = req.body;
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { organizationId: reqOrg, bankAccounts, deliveryRates, standardFaq } = req.body || {};
+  const organizationId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!organizationId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
 
   try {
+    await chatRepository.ensureOrganization(organizationId);
     const updated = await prisma.ecommerceKnowledge.upsert({
       where: { organizationId },
       create: {
         organizationId,
-        bankAccounts,
-        deliveryRates,
-        standardFaq,
+        bankAccounts: bankAccounts || {},
+        deliveryRates: deliveryRates || {},
+        standardFaq: standardFaq || {},
       },
       update: {
-        bankAccounts,
-        deliveryRates,
-        standardFaq,
+        bankAccounts: bankAccounts || {},
+        deliveryRates: deliveryRates || {},
+        standardFaq: standardFaq || {},
       },
     });
 
-    res.json({ success: true, data: updated });
+    return res.json({ success: true, data: updated });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 });
 

@@ -14,9 +14,15 @@ export class MessengerAdapter implements IChannelAdapter {
     credentials: Record<string, any>
   ): boolean {
     const signature = headers['x-hub-signature-256'] as string;
-    const appSecret = credentials.appSecret;
+    const appSecret = credentials.appSecret || process.env.FB_APP_SECRET;
 
-    if (!appSecret) return true; // If no secret configured, bypass (for initial testing)
+    if (!appSecret) {
+      if (process.env.NODE_ENV === 'production' && process.env.ALLOW_UNSIGNED_WEBHOOKS !== 'true') {
+        console.warn('⚠️ [SECURITY] Rejecting unsigned Messenger webhook: missing appSecret');
+        return false;
+      }
+      return true;
+    }
     if (!signature) return false;
 
     const expectedSignature = `sha256=${crypto

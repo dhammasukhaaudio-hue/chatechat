@@ -31,6 +31,8 @@ import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.BridgeActivity;
+import com.google.firebase.FirebaseApp;
+import com.google.firebase.messaging.FirebaseMessaging;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -39,8 +41,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -58,17 +62,19 @@ public class MainActivity extends BridgeActivity {
     public static final String CHANNEL_DESC = "Customer messages, floating popups, lock-screen alerts and sounds";
     private static int notificationCounter = 1000;
 
-    private static final String PREFS_NAME = "chatechat_native_prefs";
-    private static final String PREF_BASE_URL = "pref_base_url";
-    private static final String PREF_ORG_ID = "pref_org_id";
+    public static final String PREFS_NAME = "chatechat_native_prefs";
+    public static final String PREF_BASE_URL = "pref_base_url";
+    public static final String PREF_ORG_ID = "pref_org_id";
+    public static final String PREF_AUTH_TOKEN = "pref_auth_token";
+    public static final String PREF_FCM_TOKEN = "pref_fcm_token";
 
     private ScheduledExecutorService backgroundPoller = null;
-    private final Set<String> seenMessageIds = Collections.synchronizedSet(new HashSet<>());
-    private final Set<String> notifiedMessageIds = Collections.synchronizedSet(new HashSet<>());
-    private final Map<String, Long> recentContentNotifications = Collections.synchronizedMap(new HashMap<>());
-    private final Object notificationLock = new Object();
+    private static final Set<String> seenMessageIds = Collections.synchronizedSet(new HashSet<>());
+    private static final Set<String> notifiedMessageIds = Collections.synchronizedSet(new HashSet<>());
+    private static final Map<String, Long> recentContentNotifications = Collections.synchronizedMap(new HashMap<>());
+    private static final Object notificationLock = new Object();
     private volatile boolean isInitialPollComplete = false;
-    private volatile boolean isAppInForeground = false;
+    private static volatile boolean isAppInForeground = false;
 
     // In-App Auto-Update state
     private volatile boolean isUpdateCheckRunning = false;
@@ -81,7 +87,7 @@ public class MainActivity extends BridgeActivity {
     public class NativeAudioInterface {
 
         @JavascriptInterface
-        public void startBackgroundSync(String baseUrl, String organizationId) {
+        public void startBackgroundSync(String baseUrl, String organizationId, String authToken) {
             if (baseUrl != null && !baseUrl.trim().isEmpty()) {
                 saveSetting(PREF_BASE_URL, baseUrl.trim());
             }
@@ -98,7 +104,26 @@ public class MainActivity extends BridgeActivity {
                     saveSetting(PREF_ORG_ID, newOrg);
                 }
             }
+            if (authToken != null && !authToken.trim().isEmpty()) {
+                saveSetting(PREF_AUTH_TOKEN, authToken.trim());
+            }
+            initFcmIfAvailable();
             startNativePoller();
+        }
+
+        @JavascriptInterface
+        public void startBackgroundSync(String baseUrl, String organizationId) {
+            startBackgroundSync(baseUrl, organizationId, null);
+        }
+
+        @JavascriptInterface
+        public boolean isFcmActive() {
+            return !getSetting(PREF_FCM_TOKEN, "").trim().isEmpty();
+        }
+
+        @JavascriptInterface
+        public void clearAuthSession() {
+            saveSetting(PREF_AUTH_TOKEN, "");
         }
 
         @JavascriptInterface
@@ -186,6 +211,7 @@ public class MainActivity extends BridgeActivity {
         createNotificationChannel();
         promptNotificationPermission();
         setupNativeInterface();
+        initFcmIfAvailable();
         startNativePoller();
 
         // Schedule automatic in-app update check 2.5s after launch
@@ -259,9 +285,9 @@ public class MainActivity extends BridgeActivity {
     private String getInstalledVersionName() {
         try {
             PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
-            return pInfo.versionName != null ? pInfo.versionName : "1.1.0";
+            return pInfo.versionName != null ? pInfo.versionName : "1.2.0";
         } catch (Exception ignored) {
-            return "1.1.0";
+            return "1.2.0";
         }
     }
 
@@ -273,7 +299,7 @@ public class MainActivity extends BridgeActivity {
             }
             return pInfo.versionCode;
         } catch (Exception ignored) {
-            return 2L;
+            return 3L;
         }
     }
 
@@ -520,6 +546,11 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void createNotificationChannel() {
+        createNotificationChannel(this);
+    }
+
+    public static void createNotificationChannel(Context ctx) {
+        if (ctx == null) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
             AudioAttributes audioAttributes = new AudioAttributes.Builder()
@@ -539,11 +570,85 @@ public class MainActivity extends BridgeActivity {
             channel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
             channel.setSound(soundUri, audioAttributes);
 
-            NotificationManager manager = getSystemService(NotificationManager.class);
+            NotificationManager manager = ctx.getSystemService(NotificationManager.class);
             if (manager != null) {
                 manager.createNotificationChannel(channel);
             }
         }
+    }
+
+    private void initFcmIfAvailable() {
+        try {
+            if (FirebaseApp.getApps(this).isEmpty()) {
+                return;
+            }
+            FirebaseMessaging.getInstance().getToken().addOnSuccessListener(token -> {
+                if (token == null || token.trim().isEmpty()) return;
+                String cleanToken = token.trim();
+                saveSetting(PREF_FCM_TOKEN, cleanToken);
+                registerFcmTokenWithBackendAsync(getApplicationContext(), cleanToken);
+                final String script = "try{ window.__chatechatOnFcmToken && window.__chatechatOnFcmToken(" + JSONObject.quote(cleanToken) + "); }catch(e){}";
+                runOnUiThread(() -> {
+                    try {
+                        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+                        if (webView != null) {
+                            webView.evaluateJavascript(script, null);
+                        }
+                    } catch (Exception ignored) {}
+                });
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    public static void registerFcmTokenWithBackendAsync(Context ctx, String fcmToken) {
+        if (ctx == null || fcmToken == null || fcmToken.trim().isEmpty()) return;
+        final Context appCtx = ctx.getApplicationContext();
+        final String cleanToken = fcmToken.trim();
+        Executors.newSingleThreadExecutor().execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                SharedPreferences prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                String authToken = prefs.getString(PREF_AUTH_TOKEN, "").trim();
+                if (authToken.isEmpty()) return;
+
+                String baseUrl = prefs.getString(PREF_BASE_URL, "https://chatechat.onrender.com").trim();
+                if (baseUrl.endsWith("/")) {
+                    baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
+                }
+                String orgId = prefs.getString(PREF_ORG_ID, "").trim();
+
+                JSONObject payload = new JSONObject();
+                payload.put("token", cleanToken);
+                payload.put("platform", "ANDROID");
+                payload.put("deviceName", Build.MODEL != null ? Build.MODEL : "Android");
+                if (!orgId.isEmpty()) {
+                    payload.put("organizationId", orgId);
+                }
+
+                URL url = new URL(baseUrl + "/api/v1/push/register");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(6000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Authorization", "Bearer " + authToken);
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("Accept", "application/json");
+
+                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                }
+                conn.getResponseCode();
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    public static void showFcmNotification(Context ctx, String messageId, String title, String message) {
+        dispatchNotification(ctx, isAppInForeground, messageId, title, message);
     }
 
     private synchronized void startNativePoller() {
@@ -551,11 +656,20 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         backgroundPoller = Executors.newSingleThreadScheduledExecutor();
-        backgroundPoller.scheduleWithFixedDelay(this::checkServerForInboundMessages, 2, 3, TimeUnit.SECONDS);
+        backgroundPoller.scheduleWithFixedDelay(this::checkServerForInboundMessages, 3, 10, TimeUnit.SECONDS);
     }
 
     private void checkServerForInboundMessages() {
+        HttpURLConnection conn = null;
         try {
+            if (!getSetting(PREF_FCM_TOKEN, "").trim().isEmpty()) {
+                return;
+            }
+            String authToken = getSetting(PREF_AUTH_TOKEN, "").trim();
+            if (authToken.isEmpty()) {
+                return;
+            }
+
             String baseUrl = getSetting(PREF_BASE_URL, "https://chatechat.onrender.com");
             String orgId = getSetting(PREF_ORG_ID, "");
             if (baseUrl.endsWith("/")) {
@@ -569,13 +683,17 @@ public class MainActivity extends BridgeActivity {
             }
 
             URL url = new URL(urlBuilder.toString());
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(4000);
             conn.setReadTimeout(4000);
             conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + authToken);
 
             int code = conn.getResponseCode();
+            if (code == 401) {
+                return;
+            }
             if (code == 200) {
                 BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
                 StringBuilder response = new StringBuilder();
@@ -628,13 +746,19 @@ public class MainActivity extends BridgeActivity {
                     isInitialPollComplete = true;
                 }
             }
-            conn.disconnect();
         } catch (Exception ignored) {
             // Background network fluctuation / offline handling
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 
     private void triggerNotification(String messageId, String title, String message) {
+        dispatchNotification(this, isAppInForeground, messageId, title, message);
+    }
+
+    public static void dispatchNotification(Context ctx, boolean inForeground, String messageId, String title, String message) {
+        if (ctx == null) return;
         try {
             String cleanId = messageId != null ? messageId.trim() : "";
             String cleanTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "ChateChat";
@@ -667,11 +791,11 @@ public class MainActivity extends BridgeActivity {
                 recentContentNotifications.put(contentKey, now);
             }
 
-            createNotificationChannel();
+            createNotificationChannel(ctx);
 
             // 1. Wake CPU & screen when device is locked/backgrounded
-            if (!isAppInForeground) {
-                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (!inForeground) {
+                PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
                 if (pm != null) {
                     try {
                         PowerManager.WakeLock wakeLock = pm.newWakeLock(
@@ -686,18 +810,18 @@ public class MainActivity extends BridgeActivity {
             }
 
             // 2. Prepare PendingIntent to open app on tap
-            Intent intent = new Intent(this, MainActivity.class);
+            Intent intent = new Intent(ctx, MainActivity.class);
             intent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 flags |= PendingIntent.FLAG_IMMUTABLE;
             }
-            PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, intent, flags);
+            PendingIntent pendingIntent = PendingIntent.getActivity(ctx, 0, intent, flags);
 
             Uri defaultSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
 
             // 3. Build Heads-Up Floating & Lock-screen Notification
-            NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_ID)
                     .setSmallIcon(R.mipmap.ic_launcher)
                     .setContentTitle(cleanTitle)
                     .setContentText(cleanMsg)
@@ -712,9 +836,9 @@ public class MainActivity extends BridgeActivity {
                     .setContentIntent(pendingIntent)
                     .setFullScreenIntent(pendingIntent, true);
 
-            NotificationManagerCompat notificationManager = NotificationManagerCompat.from(this);
+            NotificationManagerCompat notificationManager = NotificationManagerCompat.from(ctx);
             boolean postedNotification = false;
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            if (ActivityCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 int notifId = !cleanId.isEmpty() ? Math.abs(cleanId.hashCode()) : notificationCounter++;
                 notificationManager.notify(notifId, builder.build());
                 postedNotification = true;
@@ -725,13 +849,13 @@ public class MainActivity extends BridgeActivity {
             if (!postedNotification || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
                 try {
                     if (defaultSoundUri != null) {
-                        Ringtone r = RingtoneManager.getRingtone(getApplicationContext(), defaultSoundUri);
+                        Ringtone r = RingtoneManager.getRingtone(ctx.getApplicationContext(), defaultSoundUri);
                         if (r != null) {
                             r.play();
                         }
                     }
                 } catch (Exception ignored) {}
-                doVibrate(250);
+                doVibrate(ctx, 250);
             }
 
         } catch (Exception e) {
@@ -740,8 +864,13 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void doVibrate(long ms) {
+        doVibrate(this, ms);
+    }
+
+    private static void doVibrate(Context ctx, long ms) {
+        if (ctx == null) return;
         try {
-            Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            Vibrator v = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
             if (v != null && v.hasVibrator()) {
                 long duration = ms > 0 ? ms : 250;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

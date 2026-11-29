@@ -10,49 +10,129 @@ import express from 'express';
 import http from 'http';
 import { Server as SocketIOServer } from 'socket.io';
 import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import fs from 'fs';
 import path from 'path';
+import { prisma } from '@chatechat/database';
 import { webhookRouter } from './modules/webhooks/webhook.controller';
 import { chatRouter } from './modules/chat/chat.controller';
 import { aiRouter } from './modules/ai/ai.controller';
 import { financialRouter } from './modules/financial/financial.controller';
 import { adminRouter } from './modules/admin/admin.controller';
 import { authRouter } from './modules/auth/auth.controller';
+import { mediaRouter } from './modules/media/media.controller';
+import { pushRouter } from './modules/push/push.controller';
 import { getAdminPortalHtml } from './modules/admin/admin-view';
 import { SOCKET_EVENTS } from '@chatechat/shared-types';
 import { OutboundService } from './modules/chat/outbound.service';
 import { telegramPollingService } from './modules/webhooks/telegram-polling.service';
+import { AuthTokenPayload, resolveAuthorizedOrgId, verifyAuthToken } from './modules/auth/jwt.service';
+import { PersistentStore } from './modules/common/persistent-store.service';
 
 const app = express();
+app.set('trust proxy', 1);
 const server = http.createServer(app);
+
+// Strict CORS Allowlist (Web Dashboard, Local Dev, Capacitor Android WebView, custom CORS_ORIGINS)
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://chatechat.onrender.com',
+  'http://localhost:3000',
+  'http://localhost:4000',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:4000',
+  'http://localhost',
+  'https://localhost',
+  'capacitor://localhost',
+];
+const EXTRA_ORIGINS = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const ALLOWED_ORIGINS = new Set([...DEFAULT_ALLOWED_ORIGINS, ...EXTRA_ORIGINS]);
+
+const corsOriginValidator = (
+  origin: string | undefined,
+  callback: (err: Error | null, allow?: boolean) => void
+) => {
+  if (!origin || ALLOWED_ORIGINS.has(origin)) {
+    callback(null, true);
+    return;
+  }
+  callback(null, false);
+};
 
 const io = new SocketIOServer(server, {
   cors: {
-    origin: '*',
+    origin: corsOriginValidator,
     methods: ['GET', 'POST'],
+    credentials: true,
   },
 });
+
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+  })
+);
 
 // Middleware with rawBody preservation for HMAC signature verification
 app.use(
   express.json({
+    limit: '15mb',
     verify: (req: any, _res, buf) => {
       req.rawBody = buf;
     },
   })
 );
-app.use(express.urlencoded({ extended: true }));
-app.use(cors());
+app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+app.use(
+  cors({
+    origin: corsOriginValidator,
+    credentials: true,
+  })
+);
+
+// Rate Limiters
+const authRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, error: 'Too many authentication attempts. Please try again later.' },
+});
+
+const apiRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) =>
+    req.path.startsWith('/media') ||
+    req.path === '/webhooks/messenger' ||
+    req.path.startsWith('/webhooks/viber/') ||
+    req.path.startsWith('/webhooks/tiktok/') ||
+    /^\/webhooks\/telegram\/\d+$/.test(req.path),
+  message: { success: false, error: 'Rate limit exceeded. Please slow down.' },
+});
+
+app.use('/api/v1/auth/login', authRateLimiter);
+app.use('/api/v1/auth/admin/login', authRateLimiter);
+app.use('/api/v1/auth/register', authRateLimiter);
+app.use('/api/v1/auth/reset-password', authRateLimiter);
+app.use('/api/v1', apiRateLimiter);
 
 // Health check endpoint for Render / UptimeRobot 24/7 Keep-Alive (Server & Database)
 app.get('/health', async (_req, res) => {
   let dbStatus = 'connected';
   try {
-    // Ping database to keep both Render and Supabase alive
     if (prisma && prisma.user) {
       await prisma.user.findFirst({ select: { id: true } });
+    } else {
+      dbStatus = 'unavailable';
     }
-  } catch (err: any) {
+  } catch {
     dbStatus = 'offline_or_fallback';
   }
 
@@ -79,13 +159,15 @@ app.get(['/admin', '/admin-login', '/super-admin', '/admin/portal'], (_req, res)
   return res.send(getAdminPortalHtml());
 });
 
-// Register Webhook Pipeline, Chat REST APIs, Admin & Auth Controllers
+// Register Webhook Pipeline, Chat REST APIs, Media Proxy, Push & Auth Controllers
 app.use('/api/v1/webhooks', webhookRouter);
 app.use('/api/v1/chat', chatRouter);
 app.use('/api/v1/ai', aiRouter);
 app.use('/api/v1/financial', financialRouter);
 app.use('/api/v1/admin', adminRouter);
 app.use('/api/v1/auth', authRouter);
+app.use('/api/v1/media', mediaRouter);
+app.use('/api/v1/push', pushRouter);
 
 // =========================================================================
 // Mobile Android APK Download & App Version Check Service
@@ -100,8 +182,8 @@ app.get(['/api/v1/app/version', '/app/version'], (_req, res) => {
   ];
 
   let versionData: any = {
-    versionCode: 2,
-    versionName: '1.1.0',
+    versionCode: 3,
+    versionName: '1.2.0',
     apkUrl: 'https://chatechat.onrender.com/download/apk',
     releaseNotes: 'Latest ChateChat Update',
     forceUpdate: false,
@@ -147,7 +229,6 @@ app.get(['/download/apk', '/app.apk', '/apk', '/dl', '/download/chatechat.apk'],
     }
   }
 
-  // Fallback response with friendly guidance
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   return res.status(200).send(`
     <!DOCTYPE html>
@@ -203,73 +284,113 @@ if (fs.existsSync(DASHBOARD_OUT)) {
     return next();
   });
 } else {
-  // Fallback if static dashboard not yet generated
   app.get('/', (_req, res) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.send(getAdminPortalHtml());
   });
 }
 
-// Socket.io Real-time Event Management
-io.on('connection', (socket) => {
-  console.log(`⚡ Client connected to socket: ${socket.id}`);
+// Socket.io Real-time Event Management with Strict JWT Authentication
+io.use((socket, next) => {
+  const authToken =
+    (socket.handshake.auth?.token as string | undefined) ||
+    (typeof socket.handshake.headers?.authorization === 'string' &&
+    socket.handshake.headers.authorization.toLowerCase().startsWith('bearer ')
+      ? socket.handshake.headers.authorization.slice(7).trim()
+      : undefined);
 
-  // Agent joins organization and conversation rooms
-  socket.on(SOCKET_EVENTS.AGENT_AUTH, ({ organizationId, agentId }: { organizationId: string; agentId: string }) => {
-    const normalizedOrg = (organizationId || 'org_royal').toLowerCase().trim();
+  if (!authToken) {
+    return next(new Error('UNAUTHORIZED'));
+  }
+
+  const verified = verifyAuthToken(authToken);
+  if (!verified) {
+    return next(new Error('UNAUTHORIZED'));
+  }
+
+  socket.data.authUser = verified;
+  return next();
+});
+
+io.on('connection', (socket) => {
+  const authUser = socket.data.authUser as AuthTokenPayload;
+  const defaultOrg = authUser.organizationId.toLowerCase().trim();
+  socket.join(`org:${defaultOrg}`);
+  socket.join(`agent:${authUser.userId}`);
+  console.log(`⚡ Authenticated socket connected: ${socket.id} (${authUser.name} -> org:${defaultOrg})`);
+
+  socket.on(SOCKET_EVENTS.AGENT_AUTH, ({ organizationId }: { organizationId?: string } = {}) => {
+    const allowedOrg = resolveAuthorizedOrgId(authUser, organizationId) || authUser.organizationId;
+    const normalizedOrg = allowedOrg.toLowerCase().trim();
     socket.join(`org:${normalizedOrg}`);
-    socket.join(`agent:${agentId}`);
-    console.log(`👨‍💻 Agent ${agentId} authenticated into org:${normalizedOrg}`);
+    socket.join(`agent:${authUser.userId}`);
   });
 
-  socket.on(SOCKET_EVENTS.AGENT_JOIN_CONVERSATION, ({ conversationId }: { conversationId: string }) => {
+  socket.on(SOCKET_EVENTS.AGENT_JOIN_CONVERSATION, async ({ conversationId }: { conversationId: string }) => {
+    if (!conversationId) return;
+    try {
+      const conv = await prisma.conversation.findUnique({
+        where: { id: conversationId },
+        select: { organizationId: true },
+      });
+      if (conv && !resolveAuthorizedOrgId(authUser, conv.organizationId)) {
+        return;
+      }
+    } catch {}
     socket.join(`conv:${conversationId}`);
   });
 
   socket.on(SOCKET_EVENTS.AGENT_LEAVE_CONVERSATION, ({ conversationId }: { conversationId: string }) => {
-    socket.leave(`conv:${conversationId}`);
+    if (conversationId) socket.leave(`conv:${conversationId}`);
   });
 
-  // Outbound message dispatched by Agent in Dashboard
   socket.on(
     SOCKET_EVENTS.OUTGOING_MESSAGE,
     async (data: {
       conversationId: string;
-      agentId: string;
-      agentName: string;
       content: string;
       mediaUrl?: string;
       clientMessageId?: string;
     }) => {
-      // 1. Direct Telegram dispatch if conversation is from Telegram
+      if (!data?.conversationId || !data?.content) return;
+      const verifiedOrg = authUser.organizationId;
+      const verifiedName = authUser.name || 'Agent';
+
       if (data.conversationId.startsWith('conv_tg_')) {
         const chatId = data.conversationId.replace('conv_tg_', '');
-        await telegramPollingService.sendMessage(chatId, data.content, data.agentName, undefined, data.clientMessageId);
+        await telegramPollingService.sendMessage(
+          chatId,
+          data.content,
+          verifiedName,
+          undefined,
+          data.clientMessageId,
+          verifiedOrg
+        );
         return;
       }
 
-      // 2. Dispatch via OutboundService with database persistence
       try {
         await OutboundService.dispatchOutboundMessage(
           data.conversationId,
           {
             type: 'AGENT',
-            id: data.agentId,
-            name: data.agentName,
+            id: authUser.userId,
+            name: verifiedName,
           },
           data.content,
           'TEXT',
           data.mediaUrl,
           (event, room, payload) => io.to(room).emit(event, payload)
         );
-      } catch (err: any) {
-        // In-memory / development fallback: broadcast to other agents
-        io.to(`org:org_royal`).emit(SOCKET_EVENTS.OUTGOING_MESSAGE, {
+      } catch {
+        const orgRoom = `org:${verifiedOrg.toLowerCase().trim()}`;
+        io.to(orgRoom).emit(SOCKET_EVENTS.OUTGOING_MESSAGE, {
           message: {
             id: data.clientMessageId || `msg_agent_${Date.now()}`,
             conversationId: data.conversationId,
             senderType: 'AGENT',
-            senderName: data.agentName,
+            senderId: authUser.userId,
+            senderName: verifiedName,
             content: data.content,
             createdAt: new Date().toISOString(),
           },
@@ -292,6 +413,10 @@ server.listen(PORT, () => {
   console.log(`💬 Chat & Unified Inbox REST: http://localhost:${PORT}/api/v1/chat`);
   console.log(`🤖 Gemini Burmese AI Assistant: http://localhost:${PORT}/api/v1/ai`);
 
-  // Start / auto-resume 24/7 Telegram Long Polling
-  telegramPollingService.autoResume(io);
+  PersistentStore.ensurePhase2Tables().catch(() => {});
+  if (process.env.DISABLE_TELEGRAM_POLLING !== 'true') {
+    telegramPollingService.autoResume(io);
+  } else {
+    console.log('ℹ️ Telegram polling auto-resume skipped (DISABLE_TELEGRAM_POLLING=true)');
+  }
 });

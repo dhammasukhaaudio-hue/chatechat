@@ -394,3 +394,43 @@ model EcommerceKnowledge {
 
   @@map("ecommerce_knowledge")
 }
+
+// -------------------------------------------------------------
+// PHASE 2: PUSH NOTIFICATION TOKENS & PERSISTENT MEDIA ASSETS
+// -------------------------------------------------------------
+
+model DevicePushToken {
+  id             String   @id @default(uuid())
+  userId         String
+  organizationId String
+  token          String   @unique
+  platform       String   @default("ANDROID") // ANDROID | WEB
+  deviceName     String?
+  isActive       Boolean  @default(true)
+  lastUsedAt     DateTime @default(now())
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([organizationId, isActive])
+  @@index([userId, isActive])
+  @@map("device_push_tokens")
+}
+
+model MediaAsset {
+  id              String   @id @default(uuid())
+  organizationId  String
+  conversationId  String?
+  filename        String
+  mimeType        String
+  sizeBytes       Int
+  storageProvider String   @default("DATABASE") // SUPABASE | DATABASE
+  storagePath     String?
+  publicUrl       String?
+  data            Bytes?
+  telegramFileId  String?  @unique
+  createdAt       DateTime @default(now())
+
+  @@index([organizationId, createdAt])
+  @@index([conversationId])
+  @@map("media_assets")
+}

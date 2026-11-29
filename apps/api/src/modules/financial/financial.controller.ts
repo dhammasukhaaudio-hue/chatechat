@@ -1,15 +1,24 @@
 import { Request, Response, Router } from 'express';
 import { PaymentVerificationEngine } from './payment-verification.service';
 import { prisma } from '@chatechat/database';
+import {
+  AuthTokenPayload,
+  requireAuth,
+  requireSystemAdmin,
+  resolveAuthorizedOrgId,
+} from '../auth/jwt.service';
 
 export const financialRouter = Router();
+
+financialRouter.use(requireAuth);
 
 /**
  * 1. Submit Deposit for Automated Verification (7-Tier Security Pipeline)
  */
 financialRouter.post('/deposit/submit', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
   const {
-    organizationId = 'org_royal',
+    organizationId,
     gateway,
     transactionId,
     amountMmk,
@@ -18,6 +27,11 @@ financialRouter.post('/deposit/submit', async (req: Request, res: Response) => {
     slipImageBase64,
     customDelayMs,
   } = req.body;
+
+  const authorizedOrg = resolveAuthorizedOrgId(authUser, organizationId);
+  if (!authorizedOrg) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
 
   if (!gateway || !transactionId || !amountMmk) {
     return res.status(400).json({
@@ -34,7 +48,7 @@ financialRouter.post('/deposit/submit', async (req: Request, res: Response) => {
 
   const result = await PaymentVerificationEngine.verifyDeposit(
     {
-      organizationId,
+      organizationId: authorizedOrg,
       gateway,
       transactionId: transactionId.toString().trim(),
       amountMmk: Number(amountMmk),
@@ -58,16 +72,21 @@ financialRouter.post('/deposit/submit', async (req: Request, res: Response) => {
  * 2. Check Deposit Status & 1-Minute Countdown
  */
 financialRouter.get('/deposit/status/:slipId', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
   const { slipId } = req.params;
 
   try {
     const statusData = await PaymentVerificationEngine.getSlipStatus(slipId);
-    res.json({
+    const authorizedOrg = resolveAuthorizedOrgId(authUser, statusData.slip?.organizationId);
+    if (!authorizedOrg) {
+      return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+    }
+    return res.json({
       success: true,
       ...statusData,
     });
   } catch (err: any) {
-    res.status(404).json({ success: false, error: err.message });
+    return res.status(404).json({ success: false, error: err.message });
   }
 });
 
@@ -75,7 +94,12 @@ financialRouter.get('/deposit/status/:slipId', async (req: Request, res: Respons
  * 2. Get Immutable Financial Ledger & Wallet Balance
  */
 financialRouter.get('/ledger/:organizationId', async (req: Request, res: Response) => {
-  const { organizationId } = req.params;
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const authorizedOrg = resolveAuthorizedOrgId(authUser, req.params.organizationId);
+  if (!authorizedOrg) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+  const organizationId = authorizedOrg;
 
   try {
     const org = await prisma.organization.findUnique({
@@ -121,8 +145,10 @@ financialRouter.get('/ledger/:organizationId', async (req: Request, res: Respons
 /**
  * 3. Admin Manual Approval (for High-Value > 50,000 MMK Held Transactions)
  */
-financialRouter.post('/deposit/admin-approve', async (req: Request, res: Response) => {
-  const { slipId, adminUserId = 'admin_michael', approved = true, notes } = req.body;
+financialRouter.post('/deposit/admin-approve', requireSystemAdmin, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { slipId, approved = true, notes } = req.body;
+  const adminUserId = authUser.userId;
 
   if (!slipId) {
     return res.status(400).json({ success: false, error: 'slipId is required.' });

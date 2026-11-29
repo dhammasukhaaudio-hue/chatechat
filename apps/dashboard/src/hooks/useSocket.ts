@@ -6,21 +6,26 @@ import { getApiBaseUrl } from '../lib/api-config';
 interface UseSocketProps {
   organizationId: string;
   agentId: string;
+  token?: string | null;
   onIncomingMessage?: (data: any) => void;
   onOutgoingMessage?: (data: any) => void;
   onConversationAssigned?: (data: any) => void;
   onConversationResolved?: (data: any) => void;
+  onReconnect?: () => void;
 }
 
 export function useSocket({
   organizationId,
   agentId,
+  token,
   onIncomingMessage,
   onOutgoingMessage,
   onConversationAssigned,
   onConversationResolved,
+  onReconnect,
 }: UseSocketProps) {
   const socketRef = useRef<Socket | null>(null);
+  const hasConnectedRef = useRef(false);
 
   const onIncomingMessageRef = useRef(onIncomingMessage);
   onIncomingMessageRef.current = onIncomingMessage;
@@ -34,10 +39,20 @@ export function useSocket({
   const onConversationResolvedRef = useRef(onConversationResolved);
   onConversationResolvedRef.current = onConversationResolved;
 
+  const onReconnectRef = useRef(onReconnect);
+  onReconnectRef.current = onReconnect;
+
   useEffect(() => {
+    if (!token) {
+      socketRef.current = null;
+      return;
+    }
+
+    hasConnectedRef.current = false;
     const socketUrl = getApiBaseUrl();
     const socket = io(socketUrl, {
       transports: ['websocket', 'polling'],
+      auth: { token },
     });
 
     socketRef.current = socket;
@@ -45,6 +60,10 @@ export function useSocket({
     socket.on('connect', () => {
       console.log('Connected to ChateChat Real-Time Server');
       socket.emit(SOCKET_EVENTS.AGENT_AUTH, { organizationId, agentId });
+      if (hasConnectedRef.current) {
+        onReconnectRef.current?.();
+      }
+      hasConnectedRef.current = true;
     });
 
     const handleIncoming = (data: any) => {
@@ -76,7 +95,7 @@ export function useSocket({
       socket.off(SOCKET_EVENTS.CONVERSATION_RESOLVED);
       socket.disconnect();
     };
-  }, [organizationId, agentId]);
+  }, [organizationId, agentId, token]);
 
   const joinConversation = (conversationId: string) => {
     socketRef.current?.emit(SOCKET_EVENTS.AGENT_JOIN_CONVERSATION, { conversationId });

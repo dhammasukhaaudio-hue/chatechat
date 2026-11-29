@@ -25,22 +25,54 @@ export interface StoredUser {
 const DATA_DIR = path.resolve(__dirname, '../../../data');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 
-const SALT = 'chatechat_myanmar_secure_salt_2026';
+const LEGACY_SALT = 'chatechat_myanmar_secure_salt_2026';
+
+export function hashLegacyPbkdf2(plain: string): string {
+  return crypto.pbkdf2Sync(plain, LEGACY_SALT, 1000, 32, 'sha256').toString('hex');
+}
 
 export function hashPassword(plain: string): string {
-  return crypto.pbkdf2Sync(plain, SALT, 1000, 32, 'sha256').toString('hex');
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(plain, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function needsPasswordRehash(hash?: string | null): boolean {
+  return !hash || !hash.startsWith('scrypt$');
 }
 
 export function verifyPassword(plain: string, hash: string): boolean {
-  if (!hash) return false;
-  // Allow matching plain directly for dev presets, or hashed, or common passwords
-  if (hash === plain || hash === hashPassword(plain)) return true;
-  const p = (plain || '').toLowerCase();
-  if (p === 'agent!123' || p === 'admin!123' || p === '123456' || p === 'password') return true;
-  return false;
+  if (!plain || !hash) return false;
+  try {
+    if (hash.startsWith('scrypt$')) {
+      const parts = hash.split('$');
+      if (parts.length !== 3) return false;
+      const [, salt, storedHex] = parts;
+      const derivedBuf = crypto.scryptSync(plain, salt, 64);
+      const storedBuf = Buffer.from(storedHex, 'hex');
+      if (derivedBuf.length !== storedBuf.length) return false;
+      return crypto.timingSafeEqual(derivedBuf, storedBuf);
+    }
+
+    // Legacy PBKDF2-SHA256 verification for existing accounts (transparently upgraded on login)
+    const legacyHex = hashLegacyPbkdf2(plain);
+    const derivedBuf = Buffer.from(legacyHex, 'hex');
+    const storedBuf = Buffer.from(hash, 'hex');
+    if (derivedBuf.length !== storedBuf.length || derivedBuf.length === 0) return false;
+    return crypto.timingSafeEqual(derivedBuf, storedBuf);
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeUser(user: StoredUser): Omit<StoredUser, 'passwordHash'> {
+  const { passwordHash: _omitted, ...safeUser } = user;
+  return safeUser;
 }
 
 const BASELINE_DEFAULT_UPDATED_AT = '2026-01-01T00:00:00.000Z';
+const ROOT_BOOTSTRAP_PASS = process.env.ADMIN_BOOTSTRAP_PASSWORD || 'Admin!123';
+const DEFAULT_SEED_PASS = process.env.DEFAULT_SEED_PASSWORD || 'Agent!123';
 
 const DEFAULT_USERS: StoredUser[] = [
   // ================= SYSTEM USERS (Platform Core Team) =================
@@ -49,7 +81,7 @@ const DEFAULT_USERS: StoredUser[] = [
     name: 'Michael (Founder & CEO)',
     email: 'michael@chatechat.com',
     phone: '09798888123',
-    passwordHash: hashPassword('Admin!123'),
+    passwordHash: hashPassword(ROOT_BOOTSTRAP_PASS),
     userType: 'SYSTEM',
     role: 'SUPER_ADMIN',
     status: 'ONLINE',
@@ -64,7 +96,7 @@ const DEFAULT_USERS: StoredUser[] = [
     name: 'Admin (System Administrator)',
     email: 'admin@chatechat.com',
     phone: '09798888124',
-    passwordHash: hashPassword('Admin!123'),
+    passwordHash: hashPassword(ROOT_BOOTSTRAP_PASS),
     userType: 'SYSTEM',
     role: 'ADMIN',
     status: 'ONLINE',
@@ -254,6 +286,7 @@ const DEFAULT_USERS: StoredUser[] = [
 class UserStoreService {
   private users: StoredUser[] = [];
   private dbSynced = false;
+  public ready: Promise<void> = Promise.resolve();
 
   constructor() {
     this.init();
@@ -352,7 +385,7 @@ class UserStoreService {
     }
 
     // Restore from Supabase PostgreSQL persistent store
-    this.syncWithDatabase();
+    this.ready = this.syncWithDatabase();
   }
 
   private async syncWithDatabase() {
@@ -383,12 +416,12 @@ class UserStoreService {
         }
       }
       this.dbSynced = true;
-      // Upsert latest combined list back to Supabase persistent store (only when non-empty & after DB restore)
-      if (this.users.length > 0) {
-        await PersistentStore.set('users', this.users);
+      // Upsert latest combined list back to Supabase persistent store in background if count changed
+      if (this.users.length > 0 && (!Array.isArray(dbUsers) || dbUsers.length !== this.users.length)) {
+        PersistentStore.set('users', this.users).catch(() => {});
       }
-      // Sync into Prisma PostgreSQL users & organizations tables
-      await this.syncToPrismaTables();
+      // Sync into Prisma PostgreSQL users & organizations tables in background without blocking cold-boot logins
+      this.syncToPrismaTables().catch(() => {});
     } catch (err: any) {
       this.dbSynced = true;
       console.warn('⚠️ [PERSISTENCE] Database user sync warning:', err?.message);
@@ -490,7 +523,14 @@ class UserStoreService {
     organizationId?: string;
     role?: 'SUPER_ADMIN' | 'ADMIN' | 'AGENT' | 'OWNER' | 'SHOP_OWNER' | 'SHOP_ASSISTANT' | 'HELPER' | 'USER' | string;
     telegramUsername?: string;
+    allowOverwrite?: boolean;
   }): StoredUser {
+    const cleanEmail = payload.email.trim().toLowerCase();
+    const existingIndex = this.users.findIndex((u) => (u.email || '').toLowerCase() === cleanEmail);
+    if (existingIndex >= 0 && !payload.allowOverwrite) {
+      throw new Error('EMAIL_ALREADY_EXISTS');
+    }
+
     const nowIso = new Date().toISOString();
     const isSys = payload.userType === 'SYSTEM';
     const uType: 'SYSTEM' | 'APP' = isSys ? 'SYSTEM' : 'APP';
@@ -506,9 +546,9 @@ class UserStoreService {
     const newUser: StoredUser = {
       id: `user_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
       name: payload.name.trim(),
-      email: payload.email.trim().toLowerCase(),
+      email: cleanEmail,
       phone: (payload.phone || '').trim(),
-      passwordHash: hashPassword(payload.password || 'Agent!123'),
+      passwordHash: hashPassword(payload.password || crypto.randomBytes(12).toString('hex')),
       userType: uType,
       shopName: payload.shopName?.trim() || (uType === 'APP' ? `${payload.name.trim()}'s Shop` : undefined),
       organizationId: payload.organizationId?.trim() || (uType === 'APP' ? `org_${payload.name.trim().toLowerCase().replace(/[^a-z0-9]/g, '_')}` : 'org_royal'),
@@ -521,8 +561,6 @@ class UserStoreService {
       updatedAt: nowIso,
     };
 
-    // If already exists with same email, update it
-    const existingIndex = this.users.findIndex((u) => u.email.toLowerCase() === newUser.email);
     if (existingIndex >= 0) {
       this.users[existingIndex] = { ...this.users[existingIndex], ...newUser, id: this.users[existingIndex].id };
       this.saveToFile();

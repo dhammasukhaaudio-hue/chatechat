@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Customer, Conversation } from '../types';
 import { ChannelBadge } from './ChannelBadge';
 import {
@@ -30,6 +30,13 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
   const [phone, setPhone] = useState(customer?.phone || '');
   const [address, setAddress] = useState(customer?.address || '');
   const [city, setCity] = useState(customer?.city || '');
+
+  useEffect(() => {
+    setPhone(customer?.phone || '');
+    setAddress(customer?.address || '');
+    setCity(customer?.city || '');
+    setIsEditing(false);
+  }, [customer?.id, customer?.phone, customer?.address, customer?.city]);
 
   const handleSave = () => {
     if (onUpdateCustomer) {

@@ -210,6 +210,103 @@ ${aiConfig.systemPrompt || 'သင်သည် မြန်မာအွန်လ
   }
 
   /**
+   * Evaluate live Telegram inbound messages against per-org AiConfig & EcommerceKnowledge
+   */
+  public static async handleLiveTelegramMessage(params: {
+    organizationId: string;
+    conversationId: string;
+    messageContent: string;
+    messageType: string;
+    mediaUrl?: string;
+    sendReply: (replyText: string) => Promise<void>;
+    triggerHandover: (reason: string) => Promise<void>;
+  }): Promise<void> {
+    try {
+      const aiConfig = await prisma.aiConfig
+        .findUnique({ where: { organizationId: params.organizationId } })
+        .catch(() => null);
+
+      if (!aiConfig || !aiConfig.isEnabled) {
+        return;
+      }
+
+      if (params.messageType === 'IMAGE' || params.mediaUrl) {
+        const slipAck =
+          'ပေးပို့ပေးသည့် ပုံ/ပြေစာအား လက်ခံရရှိပါသည်ခင်ဗျာ။ တာဝန်ကျ အရောင်းကိုယ်စားလှယ်မှ အမြန်ဆုံး စစ်ဆေးပြန်ကြားပေးပါမည်ခင်ဗျာ။ 🙏';
+        await params.sendReply(slipAck);
+        await params.triggerHandover('Customer sent image/media in Telegram');
+        return;
+      }
+
+      const keywords = aiConfig.handoverKeywords || ['လူနဲ့ပြောချင်တယ်', 'လူနဲ့', 'agent', 'human', 'admin'];
+      const lower = (params.messageContent || '').toLowerCase();
+      if (keywords.some((kw: string) => lower.includes(kw.toLowerCase()))) {
+        await params.sendReply('ဟုတ်ကဲ့ပါခင်ဗျာ။ တာဝန်ကျ အရောင်းကိုယ်စားလှယ်ထံသို့ ချက်ချင်း လွှဲပြောင်းပေးလိုက်ပါပြီခင်ဗျာ။ 🙏');
+        await params.triggerHandover(`Keyword trigger: ${params.messageContent}`);
+        return;
+      }
+
+      const ecom = await prisma.ecommerceKnowledge
+        .findUnique({ where: { organizationId: params.organizationId } })
+        .catch(() => null);
+
+      const recentMessages = await prisma.message
+        .findMany({
+          where: { conversationId: params.conversationId, isInternal: false },
+          orderBy: { createdAt: 'desc' },
+          take: 8,
+        })
+        .catch(() => []);
+      recentMessages.reverse();
+
+      const bankAccountsStr = ecom?.bankAccounts ? JSON.stringify(ecom.bankAccounts) : '';
+      const deliveryRatesStr = ecom?.deliveryRates ? JSON.stringify(ecom.deliveryRates) : '';
+
+      const systemPrompt = `${aiConfig.systemPrompt || 'သင်သည် မြန်မာအွန်လိုင်းဆိုင်၏ ယဉ်ကျေးဖော်ရွေသော AI အရောင်းလက်ထောက်ဖြစ်သည်။'}
+${bankAccountsStr ? `\n- ငွေလွှဲအကောင့်များ: ${bankAccountsStr}` : ''}
+${deliveryRatesStr ? `\n- ပို့ဆောင်ခ: ${deliveryRatesStr}` : ''}
+အော်ဒါအပြီးသတ် အတည်ပြုလိုပါက သို့မဟုတ် မသေချာပါက [HANDOVER] ဟု ထည့်သွင်းပါ။`;
+
+      let replyText = '';
+      if (process.env.GEMINI_API_KEY && !process.env.GEMINI_API_KEY.includes('Dummy')) {
+        try {
+          const client = this.getClient();
+          const formattedHistory = recentMessages.map((m: any) => ({
+            role: m.senderType === 'CUSTOMER' ? 'user' : 'model',
+            parts: [{ text: `${m.senderName}: ${m.content}` }],
+          }));
+          const response = await client.models.generateContent({
+            model: aiConfig.model || 'gemini-2.5-flash',
+            contents: [...formattedHistory, { role: 'user', parts: [{ text: params.messageContent }] }],
+            config: {
+              systemInstruction: systemPrompt,
+              temperature: aiConfig.temperature ?? 0.2,
+            },
+          });
+          replyText = response.text || '';
+        } catch (err: any) {
+          console.warn('⚠️ Gemini live TG reply fallback:', err?.message);
+        }
+      }
+
+      if (!replyText) {
+        replyText = this.generateLocalFallbackReply(params.messageContent, ecom);
+      }
+
+      if (replyText.includes('[HANDOVER]')) {
+        const clean = replyText.replace(/\[HANDOVER\]/g, '').trim();
+        if (clean) await params.sendReply(clean);
+        await params.triggerHandover('AI requested human handover');
+        return;
+      }
+
+      await params.sendReply(replyText.trim());
+    } catch (err: any) {
+      console.warn('⚠️ [AI LIVE TG] Error:', err?.message);
+    }
+  }
+
+  /**
    * High-fidelity Burmese local rule-based fallback when external API is unreachable
    */
   private static generateLocalFallbackReply(text: string, ecom: any): string {

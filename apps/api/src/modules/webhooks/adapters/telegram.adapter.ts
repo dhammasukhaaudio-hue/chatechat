@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { IChannelAdapter, ChannelConnection } from './base.adapter';
 import { ChannelType, MessageType, NormalizedInboundMessage, OutboundMessagePayload } from '@chatechat/shared-types';
 
@@ -15,8 +16,17 @@ export class TelegramAdapter implements IChannelAdapter {
     const secretHeader = headers['x-telegram-bot-api-secret-token'] as string;
     const expectedSecret = credentials.webhookSecret;
 
-    if (!expectedSecret) return true; // Optional if not set
-    return secretHeader === expectedSecret;
+    if (!expectedSecret) return true; // Optional if not set on legacy bots
+    if (!secretHeader) return false;
+
+    try {
+      const a = Buffer.from(secretHeader, 'utf8');
+      const b = Buffer.from(expectedSecret, 'utf8');
+      if (a.length !== b.length) return false;
+      return crypto.timingSafeEqual(a, b);
+    } catch {
+      return false;
+    }
   }
 
   /**

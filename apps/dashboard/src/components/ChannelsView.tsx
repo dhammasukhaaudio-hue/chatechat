@@ -5,6 +5,7 @@ import { ChannelQuotaDetails, ChannelType } from '../types';
 import { ChannelBadge } from './ChannelBadge';
 import { Check, Copy, ExternalLink, ShieldCheck, AlertCircle, RefreshCw, X, Send, Bot, Power, PlusCircle } from 'lucide-react';
 import { getApiBaseUrl } from '../lib/api-config';
+import { authFetch } from '../lib/auth-fetch';
 
 interface ChannelItem {
   type: ChannelType;
@@ -139,31 +140,14 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
       localStorage.setItem(storageKey, JSON.stringify(currentChannels));
     } catch {}
 
-    // Auto-verify backend polling if telegram token is saved for this organization
+    // Clean up any legacy raw Telegram tokens stored in localStorage
     try {
-      const savedToken = localStorage.getItem('chatechat_telegram_token_' + orgId) || (orgId === 'org_royal' ? localStorage.getItem('chatechat_telegram_token') : null);
-      if (savedToken) {
-        fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/status?organizationId=${encodeURIComponent(orgId)}`)
-          .then((r) => r.json())
-          .then((status) => {
-            if (status && status.success && !status.isRunning) {
-              fetch(`${getApiBaseUrl()}/api/v1/webhooks/connect/telegram`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  botToken: savedToken,
-                  organizationId: orgId,
-                  assignAllAgents: true,
-                }),
-              }).catch(() => {});
-            }
-          })
-          .catch(() => {});
-      }
+      localStorage.removeItem('chatechat_telegram_token_' + orgId);
+      localStorage.removeItem('chatechat_telegram_token');
     } catch {}
 
     // Sync with backend status to auto-reflect connected bot on any device (e.g. Mobile App)
-    fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/status?organizationId=${encodeURIComponent(orgId)}`)
+    authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/status?organizationId=${encodeURIComponent(orgId)}`)
       .then((r) => r.json())
       .then((status) => {
         if (!status || !status.success) return;
@@ -190,12 +174,6 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
           try { localStorage.setItem(storageKey, JSON.stringify(updated)); } catch {}
           return updated;
         });
-
-        if (!status.isActive && orgId !== 'org_royal') {
-          try {
-            localStorage.removeItem('chatechat_telegram_token_' + orgId);
-          } catch {}
-        }
       })
       .catch(() => {});
   }, [storageKey, isMy, orgId]);
@@ -232,7 +210,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
     let botId = cleanToken.includes(':') ? cleanToken.split(':')[0] : 'bot_' + Date.now();
 
     try {
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/webhooks/connect/telegram`, {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/webhooks/connect/telegram`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -249,8 +227,6 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
       if (data.success) {
         if (data.botUsername) botName = data.botUsername.startsWith('@') ? data.botUsername : `@${data.botUsername}`;
         if (data.botId) botId = data.botId;
-        localStorage.setItem('chatechat_telegram_token_' + orgId, cleanToken);
-        if (orgId === 'org_royal') localStorage.setItem('chatechat_telegram_token', cleanToken);
       } else {
         setConnectError(data.error || 'Telegram Token ချိတ်ဆက်မှု မအောင်မြင်ပါ');
         setIsConnecting(false);
@@ -342,11 +318,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
     });
 
     if (type === 'TELEGRAM') {
-      fetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/disconnect?organizationId=${encodeURIComponent(orgId)}`, { method: 'POST' }).catch(() => {});
-      try {
-        localStorage.removeItem('chatechat_telegram_token_' + orgId);
-        if (orgId === 'org_royal') localStorage.removeItem('chatechat_telegram_token');
-      } catch {}
+      authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/disconnect?organizationId=${encodeURIComponent(orgId)}`, { method: 'POST' }).catch(() => {});
     }
 
     saveChannels(updatedChannels);

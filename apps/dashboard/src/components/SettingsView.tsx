@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { CreditCard, Users, Building, Upload, CheckCircle, Plus, Info, Tag, Calendar, Clock, AlertTriangle, XCircle, ShieldCheck, RefreshCw, KeyRound, Lock, Send, Trash2, UserPlus, X, Volume2, Bell } from 'lucide-react';
 import { getApiBaseUrl } from '../lib/api-config';
+import { authFetch } from '../lib/auth-fetch';
 
 interface SettingsViewProps {
   lang: 'my' | 'en';
@@ -87,7 +88,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     } catch {}
 
     // Persist profile changes to Supabase via Backend API
-    fetch(`${getApiBaseUrl()}/api/v1/auth/update-profile`, {
+    authFetch(`${getApiBaseUrl()}/api/v1/auth/update-profile`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -138,7 +139,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setPwdSuccess(null);
 
     try {
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/change-password`, {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/auth/change-password`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -184,16 +185,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       const data = await res.json();
       if (data.success) {
-        setResetDevCode(data.devCode);
-        setResetCode(data.devCode || '123456');
+        setResetCode('');
         setResetStep(2);
       } else {
         setResetError(data.error || (isMy ? 'OTP တောင်းဆိုမှု မအောင်မြင်ပါ' : 'Failed to request OTP'));
       }
     } catch {
-      setResetDevCode('123456');
-      setResetCode('123456');
-      setResetStep(2);
+      setResetError(isMy ? 'Server နှင့် ချိတ်ဆက်မရပါ' : 'Network error requesting OTP');
     } finally {
       setResetLoading(false);
     }
@@ -226,9 +224,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         setResetError(data.error || (isMy ? 'မအောင်မြင်ပါ' : 'Password reset failed'));
       }
     } catch {
-      setResetSuccess(isMy ? 'စကားဝှက် အသစ် သတ်မှတ်ပြီးပါပြီ' : 'Password reset successfully');
-      setResetStep(1);
-      setResetNewPass('');
+      setResetError(isMy ? 'Server နှင့် ချိတ်ဆက်မရပါ' : 'Network error');
     } finally {
       setResetLoading(false);
     }
@@ -252,7 +248,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }, 1000);
     } else if (queuedCountdown === 0 && activeSlipId) {
       // 1 minute delay completed! Fetch status or finalize
-      fetch(`${getApiBaseUrl()}/api/v1/financial/deposit/status/${activeSlipId}`)
+      authFetch(`${getApiBaseUrl()}/api/v1/financial/deposit/status/${activeSlipId}`)
         .then((r) => r.json())
         .then((data) => {
           if (data.isApproved || data.slip?.status === 'AUTO_APPROVED') {
@@ -293,7 +289,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const fetchLiveAgents = async () => {
     try {
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/admin/users?organizationId=${encodeURIComponent(orgId)}`);
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/admin/users?organizationId=${encodeURIComponent(orgId)}`);
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.users) && data.users.length > 0) {
@@ -334,7 +330,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (!resetModalUser) return;
     setAdminResetLoading(true);
     try {
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/admin/users/${resetModalUser.id}/reset-password`, {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/admin/users/${resetModalUser.id}/reset-password`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ newPassword: adminNewPass.trim() }),
@@ -362,7 +358,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (!newMemberForm.name || !newMemberForm.email) return;
     setAddMemberLoading(true);
     try {
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/admin/users`, {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/admin/users`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -397,21 +393,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setDeleteLoading(true);
     try {
       const reasonText = deleteReason.trim() || (isMy ? 'အဖွဲ့ဝင်အား တာဝန်မှ ရပ်နားခြင်း' : 'Member removed from shop team');
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/admin/users/${deleteModalMember.id}`, {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/admin/users/${deleteModalMember.id}`, {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',
-          'x-actor-role': currentUser?.role || 'SHOP_OWNER',
-          'x-actor-id': currentUser?.id || 'owner_id',
-          'x-actor-name': currentUser?.name || 'Shop Owner',
-          'x-actor-org': orgId,
         },
         body: JSON.stringify({
           reason: reasonText,
-          actorRole: currentUser?.role || 'SHOP_OWNER',
-          actorId: currentUser?.id || 'owner_id',
-          actorName: currentUser?.name || 'Shop Owner',
-          actorOrg: orgId,
         }),
       });
       const data = await res.json();
@@ -814,7 +802,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     setQueuedCountdown(null);
 
                     try {
-                      const res = await fetch(`${getApiBaseUrl()}/api/v1/financial/deposit/submit`, {
+                      const res = await authFetch(`${getApiBaseUrl()}/api/v1/financial/deposit/submit`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
