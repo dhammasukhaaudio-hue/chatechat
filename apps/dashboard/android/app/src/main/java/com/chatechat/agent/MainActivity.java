@@ -285,9 +285,9 @@ public class MainActivity extends BridgeActivity {
     private String getInstalledVersionName() {
         try {
             PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
-            return pInfo.versionName != null ? pInfo.versionName : "1.2.0";
+            return pInfo.versionName != null ? pInfo.versionName : "1.2.1";
         } catch (Exception ignored) {
-            return "1.2.0";
+            return "1.2.1";
         }
     }
 
@@ -299,7 +299,7 @@ public class MainActivity extends BridgeActivity {
             }
             return pInfo.versionCode;
         } catch (Exception ignored) {
-            return 3L;
+            return 4L;
         }
     }
 

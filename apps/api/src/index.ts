@@ -182,8 +182,8 @@ app.get(['/api/v1/app/version', '/app/version'], (_req, res) => {
   ];
 
   let versionData: any = {
-    versionCode: 3,
-    versionName: '1.2.0',
+    versionCode: 4,
+    versionName: '1.2.1',
     apkUrl: 'https://chatechat.onrender.com/download/apk',
     releaseNotes: 'Latest ChateChat Update',
     forceUpdate: false,

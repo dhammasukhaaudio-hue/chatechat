@@ -1,8 +1,8 @@
 {
-  "versionCode": 3,
-  "versionName": "1.2.0",
+  "versionCode": 4,
+  "versionName": "1.2.1",
   "apkUrl": "https://chatechat.onrender.com/download/apk",
-  "releaseNotes": "Phase 1 & 2 Production Upgrade: JWT Authentication & AES-256 Encryption, PostgreSQL Real-Time Chat Sync, Rich Media & Voice Messages, FCM Push Support, and Zero-Data-Loss In-Place Update",
+  "releaseNotes": "Firebase FCM Push Notifications Enabled (Instant Killed-App & Lock-Screen Alerts) + Phase 1 & 2 Production Upgrade",
   "forceUpdate": false,
-  "updatedAt": "2026-11-29T04:48:00.000Z"
+  "updatedAt": "2026-11-29T06:15:30.000Z"
 }

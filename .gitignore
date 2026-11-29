@@ -20,6 +20,8 @@ apps/api/data/*.json
 apps/api/data/users.json
 apps/api/data/telegram-bot.json
 apps/api/data/telegram-chats.json
+apps/dashboard/android/app/google-services.json
+*firebase-adminsdk*.json
 
 # Debug Logs
 logs
