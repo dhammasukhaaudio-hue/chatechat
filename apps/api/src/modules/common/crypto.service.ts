@@ -58,3 +58,25 @@ export function decryptSecret(value: string): string {
     return value;
   }
 }
+
+/**
+ * Decrypt known credential secret keys in a channel credentials JSON object.
+ */
+export function decryptCredentialsMap(rawCreds?: Record<string, any> | null): Record<string, any> {
+  const out: Record<string, any> = { ...(rawCreds || {}) };
+  for (const key of [
+    'token',
+    'botToken',
+    'pageAccessToken',
+    'accessToken',
+    'authToken',
+    'appSecret',
+    'clientSecret',
+    'verifyToken',
+  ]) {
+    if (typeof out[key] === 'string' && out[key]) {
+      out[key] = decryptSecret(out[key]);
+    }
+  }
+  return out;
+}

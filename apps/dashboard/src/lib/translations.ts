@@ -7,6 +7,7 @@ export const translations = {
     navCustomers: 'ဝယ်သူမှတ်တမ်း (CRM)',
     navChannels: 'ချန်နယ်များ (FB/Viber/TG)',
     navAi: 'Gemini AI အရောင်းစက်',
+    navAnalytics: 'အစီရင်ခံစာ (Analytics)',
     navSettings: 'ဆက်တင်များ',
 
     // Quota widget
@@ -63,6 +64,7 @@ export const translations = {
     navCustomers: 'Customer CRM',
     navChannels: 'Channels (FB/Viber/TG)',
     navAi: 'Gemini AI Sales Bot',
+    navAnalytics: 'Analytics',
     navSettings: 'Settings',
 
     // Quota widget

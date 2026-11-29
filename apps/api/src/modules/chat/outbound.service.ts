@@ -5,6 +5,7 @@ import { telegramAdapter } from '../webhooks/adapters/telegram.adapter';
 import { viberAdapter } from '../webhooks/adapters/viber.adapter';
 import { tikTokAdapter } from '../webhooks/adapters/tiktok.adapter';
 import { IChannelAdapter } from '../webhooks/adapters/base.adapter';
+import { decryptCredentialsMap } from '../common/crypto.service';
 
 export class OutboundService {
   private static adapters: Record<ChannelType, IChannelAdapter> = {
@@ -49,7 +50,7 @@ export class OutboundService {
     }
 
     const adapter = this.adapters[conversation.channelType as ChannelType];
-    const credentials = (channel.credentials as Record<string, any>) || {};
+    const credentials = decryptCredentialsMap((channel.credentials as Record<string, any>) || {});
 
     const outboundPayload: OutboundMessagePayload = {
       conversationId: conversation.id,
@@ -94,9 +95,15 @@ export class OutboundService {
 
     // 5. Emit real-time event to Agent Dashboard
     if (socketEmitter) {
-      socketEmitter(SOCKET_EVENTS.OUTGOING_MESSAGE, `org:${conversation.organizationId}`, {
+      const room = `org:${conversation.organizationId.toLowerCase().trim()}`;
+      socketEmitter(SOCKET_EVENTS.OUTGOING_MESSAGE, room, {
         message: savedMessage,
         conversationId: conversation.id,
+      });
+      socketEmitter(SOCKET_EVENTS.MESSAGE_DELIVERED, room, {
+        conversationId: conversation.id,
+        messageId: savedMessage.id,
+        deliveredAt: new Date().toISOString(),
       });
     }
 

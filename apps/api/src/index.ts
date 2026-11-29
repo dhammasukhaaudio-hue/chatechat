@@ -182,8 +182,8 @@ app.get(['/api/v1/app/version', '/app/version'], (_req, res) => {
   ];
 
   let versionData: any = {
-    versionCode: 4,
-    versionName: '1.2.1',
+    versionCode: 5,
+    versionName: '1.3.0',
     apkUrl: 'https://chatechat.onrender.com/download/apk',
     releaseNotes: 'Latest ChateChat Update',
     forceUpdate: false,
@@ -312,11 +312,22 @@ io.use((socket, next) => {
   return next();
 });
 
+const onlineAgentsByOrg = new Map<string, Set<string>>();
+
 io.on('connection', (socket) => {
   const authUser = socket.data.authUser as AuthTokenPayload;
   const defaultOrg = authUser.organizationId.toLowerCase().trim();
   socket.join(`org:${defaultOrg}`);
   socket.join(`agent:${authUser.userId}`);
+
+  if (!onlineAgentsByOrg.has(defaultOrg)) {
+    onlineAgentsByOrg.set(defaultOrg, new Set());
+  }
+  onlineAgentsByOrg.get(defaultOrg)!.add(authUser.userId);
+  io.to(`org:${defaultOrg}`).emit(SOCKET_EVENTS.AGENT_STATUS_UPDATE, {
+    organizationId: defaultOrg,
+    onlineAgentIds: Array.from(onlineAgentsByOrg.get(defaultOrg)!),
+  });
   console.log(`⚡ Authenticated socket connected: ${socket.id} (${authUser.name} -> org:${defaultOrg})`);
 
   socket.on(SOCKET_EVENTS.AGENT_AUTH, ({ organizationId }: { organizationId?: string } = {}) => {
@@ -324,6 +335,29 @@ io.on('connection', (socket) => {
     const normalizedOrg = allowedOrg.toLowerCase().trim();
     socket.join(`org:${normalizedOrg}`);
     socket.join(`agent:${authUser.userId}`);
+    if (!onlineAgentsByOrg.has(normalizedOrg)) {
+      onlineAgentsByOrg.set(normalizedOrg, new Set());
+    }
+    onlineAgentsByOrg.get(normalizedOrg)!.add(authUser.userId);
+    io.to(`org:${normalizedOrg}`).emit(SOCKET_EVENTS.AGENT_STATUS_UPDATE, {
+      organizationId: normalizedOrg,
+      onlineAgentIds: Array.from(onlineAgentsByOrg.get(normalizedOrg)!),
+    });
+  });
+
+  socket.on(SOCKET_EVENTS.AGENT_TYPING, ({ conversationId, isTyping }: { conversationId: string; isTyping?: boolean }) => {
+    if (!conversationId) return;
+    const orgRoom = `org:${defaultOrg}`;
+    socket.to(orgRoom).emit(SOCKET_EVENTS.AGENT_TYPING, {
+      conversationId,
+      agentId: authUser.userId,
+      agentName: authUser.name || 'Agent',
+      isTyping: isTyping !== false,
+    });
+    if (isTyping !== false && conversationId.startsWith('conv_tg_')) {
+      const chatId = conversationId.replace('conv_tg_', '');
+      telegramPollingService.sendTypingAction(chatId, authUser.organizationId).catch(() => {});
+    }
   });
 
   socket.on(SOCKET_EVENTS.AGENT_JOIN_CONVERSATION, async ({ conversationId }: { conversationId: string }) => {
@@ -402,6 +436,14 @@ io.on('connection', (socket) => {
   );
 
   socket.on('disconnect', () => {
+    const orgSet = onlineAgentsByOrg.get(defaultOrg);
+    if (orgSet) {
+      orgSet.delete(authUser.userId);
+      io.to(`org:${defaultOrg}`).emit(SOCKET_EVENTS.AGENT_STATUS_UPDATE, {
+        organizationId: defaultOrg,
+        onlineAgentIds: Array.from(orgSet),
+      });
+    }
     console.log(`🔌 Client disconnected: ${socket.id}`);
   });
 });

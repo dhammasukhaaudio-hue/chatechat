@@ -6,6 +6,8 @@ import { SOCKET_EVENTS } from '@chatechat/shared-types';
 import { AuthTokenPayload, isSystemAdmin, requireAuth, resolveAuthorizedOrgId } from '../auth/jwt.service';
 import { chatRepository } from './chat-repository.service';
 import { telegramPollingService } from '../webhooks/telegram-polling.service';
+import { RoutingService } from './routing.service';
+import { AnalyticsService } from './analytics.service';
 
 export const chatRouter = Router();
 
@@ -104,6 +106,30 @@ chatRouter.post('/conversations/:id/messages', async (req: Request, res: Respons
       if (candidateId) {
         const u = await prisma.user.findUnique({ where: { id: candidateId }, select: { id: true } }).catch(() => null);
         if (u) validSenderId = u.id;
+      }
+
+      if (!access.conv) {
+        // Gracefully handle legacy conversations not yet backed by Prisma row
+        const syntheticNote = {
+          id: `note_${Date.now()}`,
+          conversationId: id,
+          senderType: 'AGENT',
+          senderId: validSenderId || authUser.userId,
+          senderName: agentName || authUser.name || 'Agent Note',
+          type: 'NOTE',
+          content,
+          mediaUrl: mediaUrl || null,
+          isInternal: true,
+          createdAt: new Date().toISOString(),
+        };
+        const socketEmitter = (req as any).socketEmitter;
+        if (socketEmitter) {
+          socketEmitter(SOCKET_EVENTS.OUTGOING_MESSAGE, `org:${authUser.organizationId.toLowerCase()}`, {
+            message: syntheticNote,
+            conversationId: id,
+          });
+        }
+        return res.json({ success: true, data: syntheticNote });
       }
 
       const note = await prisma.message.create({
@@ -320,6 +346,66 @@ chatRouter.post('/customers', async (req: Request, res: Response) => {
   }
 });
 
+chatRouter.get('/customers/export', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const orgId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
+  try {
+    const customers = await chatRepository.listCustomersForExport(orgId, req.query.tag as string | undefined);
+    const esc = (v: any) => {
+      const s = v === null || v === undefined ? '' : String(v);
+      return `"${s.replace(/"/g, '""').replace(/\r?\n/g, ' ')}"`;
+    };
+    const header = ['Name', 'Phone', 'City', 'Address', 'Tags', 'Orders', 'TotalSpentMMK', 'Channels', 'LastActive'].join(',');
+    const rows = (customers as any[]).map((c) =>
+      [
+        esc(c.name || ''),
+        esc(c.phone || ''),
+        esc(c.city || ''),
+        esc(c.address || ''),
+        esc(Array.isArray(c.tags) ? c.tags.join('; ') : ''),
+        Number(c.totalOrders || 0),
+        Number(c.totalSpentMmk || 0),
+        esc(Array.isArray(c.identities) ? c.identities.map((i: any) => i.channelType).join('; ') : ''),
+        esc(c.lastActiveAt ? new Date(c.lastActiveAt).toISOString() : ''),
+      ].join(',')
+    );
+    const csv = `\uFEFF${header}\n${rows.join('\n')}`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="chatechat-customers-${orgId}.csv"`);
+    return res.status(200).send(csv);
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+chatRouter.post('/customers/bulk-tag', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { organizationId: reqOrg, customerIds, tag, action = 'add' } = req.body || {};
+  const orgId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+  if (!Array.isArray(customerIds) || !tag || !String(tag).trim()) {
+    return res.status(400).json({ success: false, error: 'customerIds and tag are required' });
+  }
+
+  try {
+    const result = await chatRepository.bulkTagCustomers(
+      orgId,
+      customerIds.map(String),
+      String(tag),
+      action === 'remove' ? 'remove' : 'add'
+    );
+    return res.json({ success: true, ...result });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 chatRouter.patch('/customers/:id', async (req: Request, res: Response) => {
   const authUser = (req as any).authUser as AuthTokenPayload;
   const { id } = req.params;
@@ -412,6 +498,225 @@ chatRouter.get('/canned-responses', async (req: Request, res: Response) => {
     }
 
     return res.json({ success: true, data: responses });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * 7b. Create / Update / Delete Saved Quick Replies (Canned Responses)
+ */
+chatRouter.post('/canned-responses', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { organizationId: reqOrg, shortcut, title, content } = req.body || {};
+  const orgId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+  if (!shortcut || !title || !content) {
+    return res.status(400).json({ success: false, error: 'shortcut, title, and content are required' });
+  }
+
+  const cleanShortcut = String(shortcut).trim().startsWith('/')
+    ? String(shortcut).trim().toLowerCase()
+    : `/${String(shortcut).trim().toLowerCase()}`;
+
+  try {
+    await chatRepository.ensureOrganization(orgId);
+    let creator = await prisma.user.findUnique({ where: { id: authUser.userId }, select: { id: true } }).catch(() => null);
+    if (!creator) {
+      creator = await prisma.user.findFirst({ where: { organizationId: orgId }, select: { id: true } }).catch(() => null);
+    }
+    if (!creator) {
+      creator = await prisma.user
+        .upsert({
+          where: { email: authUser.email || `${authUser.userId}@chatechat.local` },
+          update: { name: authUser.name || 'Owner' },
+          create: {
+            id: authUser.userId,
+            organizationId: orgId,
+            email: authUser.email || `${authUser.userId}@chatechat.local`,
+            passwordHash: 'external_jwt_user',
+            name: authUser.name || 'Owner',
+            role: 'OWNER',
+            status: 'ONLINE',
+          },
+          select: { id: true },
+        })
+        .catch(() => null);
+    }
+    if (!creator) {
+      return res.status(500).json({ success: false, error: 'Could not resolve user record for canned response' });
+    }
+
+    const saved = await prisma.cannedResponse.upsert({
+      where: {
+        organizationId_shortcut: {
+          organizationId: orgId,
+          shortcut: cleanShortcut,
+        },
+      },
+      update: {
+        title: String(title).trim(),
+        content: String(content).trim(),
+      },
+      create: {
+        organizationId: orgId,
+        createdById: creator.id,
+        shortcut: cleanShortcut,
+        title: String(title).trim(),
+        content: String(content).trim(),
+      },
+    });
+    return res.status(201).json({ success: true, data: saved });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+chatRouter.put('/canned-responses/:id', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { id } = req.params;
+  const { organizationId: reqOrg, shortcut, title, content } = req.body || {};
+  const orgId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
+  try {
+    const existing = await prisma.cannedResponse.findFirst({
+      where: { id, organizationId: orgId },
+    });
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Canned response not found' });
+    }
+
+    const updated = await prisma.cannedResponse.update({
+      where: { id },
+      data: {
+        ...(shortcut
+          ? {
+              shortcut: String(shortcut).trim().startsWith('/')
+                ? String(shortcut).trim().toLowerCase()
+                : `/${String(shortcut).trim().toLowerCase()}`,
+            }
+          : {}),
+        ...(title ? { title: String(title).trim() } : {}),
+        ...(content ? { content: String(content).trim() } : {}),
+      },
+    });
+    return res.json({ success: true, data: updated });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+chatRouter.delete('/canned-responses/:id', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { id } = req.params;
+  const orgId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
+  try {
+    const existing = await prisma.cannedResponse.findFirst({
+      where: { id, organizationId: orgId },
+    });
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Canned response not found' });
+    }
+    await prisma.cannedResponse.delete({ where: { id } });
+    return res.json({ success: true, id });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * 7c. GET /api/v1/chat/search (Full-text chat & message search)
+ */
+chatRouter.get('/search', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const orgId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+  const q = (req.query.q as string) || '';
+  const limit = req.query.limit ? Number(req.query.limit) : 20;
+
+  try {
+    const results = await chatRepository.searchChatsAndMessages(orgId, q, limit);
+    return res.json({ success: true, data: results });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * 7d. Auto-Assignment / Smart Routing Config (5+ Seats Tier Lock)
+ */
+chatRouter.get('/routing/config', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const orgId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
+  try {
+    const status = await RoutingService.getRoutingStatus(orgId);
+    return res.json({ success: true, data: status });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+chatRouter.put('/routing/config', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { organizationId: reqOrg, enabled, strategy, onlyOnlineAgents, maxConcurrentChats } = req.body || {};
+  const orgId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
+  const role = (authUser.role || '').toUpperCase();
+  if (!isSystemAdmin(authUser) && !['OWNER', 'SHOP_OWNER', 'ADMIN', 'SHOP_ASSISTANT'].includes(role)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Auto-Assignment ဆက်တင်ကို ဆိုင်ပိုင်ရှင် (Owner) နှင့် Admin သာ ပြောင်းလဲနိုင်ပါသည်',
+    });
+  }
+
+  try {
+    const updated = await RoutingService.updateRoutingConfig(orgId, {
+      enabled,
+      strategy,
+      onlyOnlineAgents,
+      maxConcurrentChats,
+    });
+    return res.json({ success: true, data: updated });
+  } catch (error: any) {
+    if (error?.code === 'SEAT_LIMIT_REQUIRED') {
+      return res.status(403).json({ success: false, code: error.code, error: error.message });
+    }
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * 7e. GET /api/v1/chat/analytics (KPIs, Daily Trend, Channel & Agent Performance)
+ */
+chatRouter.get('/analytics', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const orgId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
+  const days = req.query.days ? Number(req.query.days) : 7;
+  try {
+    const report = await AnalyticsService.getOrganizationAnalytics(orgId, days);
+    return res.json({ success: true, data: report });
   } catch (error: any) {
     return res.status(500).json({ success: false, error: error.message });
   }

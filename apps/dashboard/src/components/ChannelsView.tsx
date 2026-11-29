@@ -111,10 +111,20 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
   const [connectSuccess, setConnectSuccess] = useState<string | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
 
-  // Facebook Connection Modal State
+  // Facebook / Viber / TikTok Modal States
   const [isFacebookModalOpen, setIsFacebookModalOpen] = useState(false);
-  const [fbPageName, setFbPageName] = useState('My Shop FB Page');
-  const [fbPageId, setFbPageId] = useState('109823478912345');
+  const [fbPageName, setFbPageName] = useState('');
+  const [fbPageId, setFbPageId] = useState('');
+  const [fbAccessToken, setFbAccessToken] = useState('');
+  const [fbAppSecret, setFbAppSecret] = useState('');
+
+  const [socialModalChannel, setSocialModalChannel] = useState<'VIBER' | 'TIKTOK' | null>(null);
+  const [socialAccountName, setSocialAccountName] = useState('');
+  const [socialIdentifier, setSocialIdentifier] = useState('');
+  const [socialAccessToken, setSocialAccessToken] = useState('');
+  const [socialSecret, setSocialSecret] = useState('');
+  const [socialError, setSocialError] = useState<string | null>(null);
+  const [isSocialConnecting, setIsSocialConnecting] = useState(false);
 
   // Load Channels per user on mount
   useEffect(() => {
@@ -146,32 +156,33 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
       localStorage.removeItem('chatechat_telegram_token');
     } catch {}
 
-    // Sync with backend status to auto-reflect connected bot on any device (e.g. Mobile App)
-    authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/status?organizationId=${encodeURIComponent(orgId)}`)
+    // Sync with backend status to auto-reflect all connected channels on any device
+    authFetch(`${getApiBaseUrl()}/api/v1/webhooks/channels/status?organizationId=${encodeURIComponent(orgId)}`)
       .then((r) => r.json())
-      .then((status) => {
-        if (!status || !status.success) return;
+      .then((res) => {
+        if (!res || !res.success || !res.channels) return;
         setChannels((prev) => {
           const updated = prev.map((c) => {
-            if (c.type === 'TELEGRAM') {
-              if (status.isActive && status.botUsername) {
-                return {
-                  ...c,
-                  isActive: true,
-                  accountName: status.botUsername,
-                  connectedAt: 'Live 24/7 Polling',
-                };
-              } else if (!status.isActive) {
-                return {
-                  ...c,
-                  isActive: false,
-                  accountName: isMy ? 'မချိတ်ဆက်ရသေးပါ' : 'Not Connected',
-                };
-              }
+            const remote = res.channels[c.type];
+            if (remote) {
+              return {
+                ...c,
+                isActive: !!remote.isActive,
+                accountName: remote.isActive
+                  ? remote.accountName || c.accountName
+                  : isMy
+                  ? 'မချိတ်ဆက်ရသေးပါ'
+                  : 'Not Connected',
+                pageId: remote.identifier || c.pageId,
+                mode: remote.mode || c.mode,
+                forwardWebhookUrl: remote.forwardWebhookUrl || c.forwardWebhookUrl,
+              };
             }
             return c;
           });
-          try { localStorage.setItem(storageKey, JSON.stringify(updated)); } catch {}
+          try {
+            localStorage.setItem(storageKey, JSON.stringify(updated));
+          } catch {}
           return updated;
         });
       })
@@ -277,24 +288,95 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
   };
 
   // ==========================================
-  // CONNECT FACEBOOK PAGE
+  // CONNECT FACEBOOK / VIBER / TIKTOK (AES-256 Encrypted in PostgreSQL)
   // ==========================================
-  const handleConnectFacebook = (e: React.FormEvent) => {
+  const handleConnectFacebook = async (e: React.FormEvent) => {
     e.preventDefault();
-    const updatedChannels = channels.map((c) => {
-      if (c.type === 'MESSENGER') {
-        return {
-          ...c,
-          isActive: true,
+    setSocialError(null);
+    setIsSocialConnecting(true);
+    try {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/webhooks/connect/channel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          organizationId: orgId,
+          channelType: 'MESSENGER',
           accountName: fbPageName.trim() || 'My Facebook Page',
-          pageId: fbPageId.trim() || '109823478912345',
-        };
+          identifier: fbPageId.trim(),
+          accessToken: fbAccessToken.trim(),
+          secret: fbAppSecret.trim() || undefined,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Failed to connect Messenger');
       }
-      return c;
-    });
+      const updatedChannels = channels.map((c) =>
+        c.type === 'MESSENGER'
+          ? {
+              ...c,
+              isActive: true,
+              accountName: json.channel.accountName,
+              pageId: json.channel.identifier,
+              webhookUrl: json.channel.webhookUrl || c.webhookUrl,
+            }
+          : c
+      );
+      saveChannels(updatedChannels);
+      setFbAccessToken('');
+      setFbAppSecret('');
+      setIsFacebookModalOpen(false);
+    } catch (err: any) {
+      setSocialError(err?.message || 'Messenger connection failed');
+    } finally {
+      setIsSocialConnecting(false);
+    }
+  };
 
-    saveChannels(updatedChannels);
-    setIsFacebookModalOpen(false);
+  const handleConnectSocialChannel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!socialModalChannel) return;
+    setSocialError(null);
+    setIsSocialConnecting(true);
+    try {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/webhooks/connect/channel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          organizationId: orgId,
+          channelType: socialModalChannel,
+          accountName: socialAccountName.trim(),
+          identifier: socialIdentifier.trim(),
+          accessToken: socialAccessToken.trim(),
+          secret: socialSecret.trim() || undefined,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || `Failed to connect ${socialModalChannel}`);
+      }
+      const updatedChannels = channels.map((c) =>
+        c.type === socialModalChannel
+          ? {
+              ...c,
+              isActive: true,
+              accountName: json.channel.accountName,
+              pageId: json.channel.identifier,
+              webhookUrl: json.channel.webhookUrl || c.webhookUrl,
+            }
+          : c
+      );
+      saveChannels(updatedChannels);
+      setSocialAccountName('');
+      setSocialIdentifier('');
+      setSocialAccessToken('');
+      setSocialSecret('');
+      setSocialModalChannel(null);
+    } catch (err: any) {
+      setSocialError(err?.message || 'Connection failed');
+    } finally {
+      setIsSocialConnecting(false);
+    }
   };
 
   // ==========================================
@@ -317,9 +399,11 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
       return c;
     });
 
-    if (type === 'TELEGRAM') {
-      authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/disconnect?organizationId=${encodeURIComponent(orgId)}`, { method: 'POST' }).catch(() => {});
-    }
+    authFetch(`${getApiBaseUrl()}/api/v1/webhooks/disconnect/channel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ organizationId: orgId, channelType: type }),
+    }).catch(() => {});
 
     saveChannels(updatedChannels);
   };
@@ -480,8 +564,12 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
                       )}
                       <button
                         onClick={() => {
+                          setSocialError(null);
                           if (channel.type === 'TELEGRAM') setIsTelegramModalOpen(true);
                           if (channel.type === 'MESSENGER') setIsFacebookModalOpen(true);
+                          if (channel.type === 'VIBER' || channel.type === 'TIKTOK') {
+                            setSocialModalChannel(channel.type);
+                          }
                         }}
                         className="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-100 hover:bg-blue-50 hover:text-blue-600 text-slate-700 transition"
                       >
@@ -491,8 +579,12 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
                   ) : (
                     <button
                       onClick={() => {
+                        setSocialError(null);
                         if (channel.type === 'TELEGRAM') setIsTelegramModalOpen(true);
                         if (channel.type === 'MESSENGER') setIsFacebookModalOpen(true);
+                        if (channel.type === 'VIBER' || channel.type === 'TIKTOK') {
+                          setSocialModalChannel(channel.type);
+                        }
                       }}
                       className="px-3.5 py-1.5 rounded-lg text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white transition flex items-center gap-1.5 shadow-sm"
                     >
@@ -784,7 +876,12 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
             </div>
 
             <form onSubmit={handleConnectFacebook} className="flex flex-col flex-1 overflow-hidden">
-              <div className="p-5 space-y-4 text-xs overflow-y-auto flex-1">
+              <div className="p-5 space-y-3.5 text-xs overflow-y-auto flex-1">
+                {socialError && (
+                  <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-medium">
+                    {socialError}
+                  </div>
+                )}
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">Facebook Page အမည်</label>
                   <input
@@ -792,19 +889,42 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
                     required
                     value={fbPageName}
                     onChange={(e) => setFbPageName(e.target.value)}
-                    placeholder="ဥပမာ- Mexes Fashion Official"
+                    placeholder="ဥပမာ- Royal Fashion Official"
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-blue-500"
                   />
                 </div>
 
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Page ID</label>
+                  <label className="block font-semibold text-slate-700 mb-1">Facebook Page ID</label>
                   <input
                     type="text"
                     required
                     value={fbPageId}
                     onChange={(e) => setFbPageId(e.target.value)}
                     placeholder="109823478912345"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono text-slate-900 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Page Access Token (Meta Developer)</label>
+                  <input
+                    type="password"
+                    required
+                    value={fbAccessToken}
+                    onChange={(e) => setFbAccessToken(e.target.value)}
+                    placeholder="EAAG..."
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono text-slate-900 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">App Secret (Optional - Webhook Verify)</label>
+                  <input
+                    type="password"
+                    value={fbAppSecret}
+                    onChange={(e) => setFbAppSecret(e.target.value)}
+                    placeholder="Meta App Secret"
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono text-slate-900 focus:outline-none focus:border-blue-500"
                   />
                 </div>
@@ -820,9 +940,110 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm"
+                  disabled={isSocialConnecting}
+                  className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm disabled:opacity-50"
                 >
-                  ချိတ်ဆက်မည် (Connect Page)
+                  {isSocialConnecting ? 'Connecting...' : 'ချိတ်ဆက်မည် (Connect Page)'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================== */}
+      {/* VIBER / TIKTOK CONNECTION MODAL                          */}
+      {/* ======================================================== */}
+      {socialModalChannel && (
+        <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full my-auto max-h-[88vh] flex flex-col overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between border-b border-slate-100 p-4 px-5 shrink-0 bg-slate-50">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <ChannelBadge channel={socialModalChannel} size="sm" />
+                <span>
+                  {socialModalChannel === 'VIBER' ? 'Viber Bot ချိတ်ဆက်ခြင်း' : 'TikTok Business DM ချိတ်ဆက်ခြင်း'}
+                </span>
+              </h3>
+              <button onClick={() => setSocialModalChannel(null)} className="text-slate-400 hover:text-slate-600 text-lg font-bold">&times;</button>
+            </div>
+
+            <form onSubmit={handleConnectSocialChannel} className="flex flex-col flex-1 overflow-hidden">
+              <div className="p-5 space-y-3.5 text-xs overflow-y-auto flex-1">
+                {socialError && (
+                  <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-medium">
+                    {socialError}
+                  </div>
+                )}
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    {socialModalChannel === 'VIBER' ? 'Viber Account အမည်' : 'TikTok Shop / Account အမည်'}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={socialAccountName}
+                    onChange={(e) => setSocialAccountName(e.target.value)}
+                    placeholder={socialModalChannel === 'VIBER' ? 'My Shop Viber' : 'My TikTok Shop'}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    {socialModalChannel === 'VIBER' ? 'Viber Bot URI' : 'TikTok Business ID'}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={socialIdentifier}
+                    onChange={(e) => setSocialIdentifier(e.target.value)}
+                    placeholder={socialModalChannel === 'VIBER' ? 'myshopbot' : 'tt_business_12345'}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono text-slate-900 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    {socialModalChannel === 'VIBER' ? 'Viber Bot Auth Token' : 'TikTok Access Token'}
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={socialAccessToken}
+                    onChange={(e) => setSocialAccessToken(e.target.value)}
+                    placeholder="AES-256 Encrypted Storage"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono text-slate-900 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                {socialModalChannel === 'TIKTOK' && (
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Client Secret (Optional)</label>
+                    <input
+                      type="password"
+                      value={socialSecret}
+                      onChange={(e) => setSocialSecret(e.target.value)}
+                      placeholder="TikTok Client Secret"
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-mono text-slate-900 focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="p-4 px-5 border-t border-slate-100 bg-slate-50 flex justify-end gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setSocialModalChannel(null)}
+                  className="px-4 py-2 rounded-lg bg-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-300"
+                >
+                  မလုပ်တော့ပါ
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSocialConnecting}
+                  className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm disabled:opacity-50"
+                >
+                  {isSocialConnecting ? 'Connecting...' : 'ချိတ်ဆက်မည်'}
                 </button>
               </div>
             </form>

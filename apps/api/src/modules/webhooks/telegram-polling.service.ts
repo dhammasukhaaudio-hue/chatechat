@@ -10,6 +10,7 @@ import { chatRepository } from '../chat/chat-repository.service';
 import { MediaService } from '../media/media.service';
 import { PushService } from '../push/push.service';
 import { GeminiService } from '../ai/gemini.service';
+import { RoutingService } from '../chat/routing.service';
 
 export async function telegramFetch(url: string, options: any = {}): Promise<any> {
   const fetchOptions = { ...options };
@@ -846,6 +847,11 @@ class TelegramPollingService {
       body: text,
     }).catch(() => {});
 
+    // Auto-Assign only if org has >= 5 seats AND enabled in routing settings
+    if (!savedConv) {
+      RoutingService.autoAssignIfEligible(orgId, convId, undefined, this.io).catch(() => {});
+    }
+
     // =========================================================================
     // Automated Bot Responder & Per-Org Gemini AI Live Pipeline
     // =========================================================================
@@ -1532,6 +1538,12 @@ ${webUrl}
             clientMessageId,
           };
           this.io.to(`org:${targetOrg}`).emit('chat:outgoing_message', payload);
+          this.io.to(`org:${targetOrg}`).emit('chat:message_delivered', {
+            conversationId: convId,
+            messageId: outId,
+            clientMessageId,
+            deliveredAt: nowIso,
+          });
         }
 
         return {
@@ -1660,19 +1672,25 @@ ${webUrl}
       );
 
       if (this.io) {
-        this.io.to(`org:${targetOrg}`).emit('chat:outgoing_message', {
-          conversation: {
-            id: convId,
-            organizationId: targetOrg,
-            lastMessageSnippet: displayContent,
-            lastMessageAt: nowIso,
-            handoverStatus: 'TRANSFERRED_TO_AGENT',
-          },
-          message: agentMsg,
-          conversationId: convId,
-          clientMessageId,
-        });
-      }
+          this.io.to(`org:${targetOrg}`).emit('chat:outgoing_message', {
+            conversation: {
+              id: convId,
+              organizationId: targetOrg,
+              lastMessageSnippet: displayContent,
+              lastMessageAt: nowIso,
+              handoverStatus: 'TRANSFERRED_TO_AGENT',
+            },
+            message: agentMsg,
+            conversationId: convId,
+            clientMessageId,
+          });
+          this.io.to(`org:${targetOrg}`).emit('chat:message_delivered', {
+            conversationId: convId,
+            messageId: agentMsg.id,
+            clientMessageId,
+            deliveredAt: nowIso,
+          });
+        }
 
       return {
         success: true,
@@ -1682,6 +1700,32 @@ ${webUrl}
     } catch (err: any) {
       return { success: false, error: err?.message || 'Failed to send media message' };
     }
+  }
+
+  private typingThrottle = new Map<string, number>();
+
+  /**
+   * Forward "typing" chat action to Telegram customer (throttled to every 4s)
+   */
+  public async sendTypingAction(chatId: string, organizationId?: string): Promise<void> {
+    const botCfg = this.getBotConfigForOrg(organizationId);
+    if (!botCfg?.token || !chatId) return;
+
+    const key = `${botCfg.botId || 'bot'}:${chatId}`;
+    const now = Date.now();
+    const last = this.typingThrottle.get(key) || 0;
+    if (now - last < 4000) return;
+    this.typingThrottle.set(key, now);
+
+    if (this.typingThrottle.size > 500) {
+      this.typingThrottle.clear();
+    }
+
+    await telegramFetch(`https://api.telegram.org/bot${botCfg.token}/sendChatAction`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { chat_id: chatId, action: 'typing' },
+    }).catch(() => {});
   }
 
   /**

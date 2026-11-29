@@ -287,6 +287,72 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [deleteReason, setDeleteReason] = useState('');
   const [deleteLoading, setDeleteLoading] = useState(false);
 
+  // Smart Routing / Auto-Assignment State (Strict 5+ Seats Tier Lock)
+  const [routingStatus, setRoutingStatus] = useState<{
+    memberCount: number;
+    minSeatsRequired: number;
+    eligible: boolean;
+    config: {
+      enabled: boolean;
+      strategy: 'ROUND_ROBIN' | 'LEAST_BUSY';
+      onlyOnlineAgents: boolean;
+      maxConcurrentChats: number;
+    };
+  }>({
+    memberCount: 1,
+    minSeatsRequired: 5,
+    eligible: false,
+    config: {
+      enabled: false,
+      strategy: 'ROUND_ROBIN',
+      onlyOnlineAgents: false,
+      maxConcurrentChats: 10,
+    },
+  });
+  const [routingSaving, setRoutingSaving] = useState(false);
+
+  const fetchRoutingStatus = async () => {
+    try {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/chat/routing/config?organizationId=${encodeURIComponent(orgId)}`);
+      if (res.ok) {
+        const json = await res.json();
+        if (json?.success && json?.data) {
+          setRoutingStatus(json.data);
+        }
+      }
+    } catch {}
+  };
+
+  const handleSaveRouting = async (nextCfg?: Partial<typeof routingStatus.config>) => {
+    setRoutingSaving(true);
+    try {
+      const payload = {
+        organizationId: orgId,
+        ...routingStatus.config,
+        ...(nextCfg || {}),
+      };
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/chat/routing/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.success) {
+        setTeamToast({ success: false, text: json?.error || 'Could not update Smart Routing settings' });
+      } else if (json?.data) {
+        setRoutingStatus(json.data);
+        setTeamToast({
+          success: true,
+          text: isMy ? 'Auto-Assignment ဆက်တင်ကို သိမ်းဆည်းပြီးပါပြီ ✅' : 'Smart Routing settings saved ✅',
+        });
+      }
+    } catch {
+      setTeamToast({ success: false, text: 'Network error saving Smart Routing' });
+    } finally {
+      setRoutingSaving(false);
+    }
+  };
+
   const fetchLiveAgents = async () => {
     try {
       const res = await authFetch(`${getApiBaseUrl()}/api/v1/admin/users?organizationId=${encodeURIComponent(orgId)}`);
@@ -323,6 +389,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     fetchLiveAgents();
+    fetchRoutingStatus();
   }, [orgId, currentUser]);
 
   const handleAdminResetPassword = async (e: React.FormEvent) => {
@@ -1002,6 +1069,100 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   ? `+${totalExtraAgentsMonthly.toLocaleString()} ${isMy ? 'MMK / လ' : 'MMK / mo'}`
                   : isMy ? 'အပိုကြေး မရှိပါ' : 'Included in Plan'}
               </span>
+            </div>
+
+            {/* Smart Routing / Auto-Assignment Panel (5+ Seats Tier Lock) */}
+            <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-xs font-bold text-slate-900">
+                      {isMy ? 'အလိုအလျောက် Chat ခွဲဝေပေးခြင်း (Auto-Assignment)' : 'Auto-Assignment / Smart Routing'}
+                    </h3>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                        routingStatus.eligible
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : 'bg-amber-50 text-amber-800 border-amber-200'
+                      }`}
+                    >
+                      {Math.max(agents.length, routingStatus.memberCount)} / {routingStatus.minSeatsRequired} Seats
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {routingStatus.eligible
+                      ? isMy
+                        ? 'ဝယ်သူအသစ် ဝင်လာသည့်အခါ ဝန်ထမ်းများဆီ အလိုအလျောက် မျှဝေပေးမည်'
+                        : 'Automatically distribute new customer chats among your team members'
+                      : isMy
+                      ? `Owner အကောင့်အပါအဝင် အဖွဲ့ဝင် ${routingStatus.minSeatsRequired} ဦးနှင့်အထက် ဝယ်ယူထားသော ဆိုင်များအတွက်သာ ဖွင့်လှစ်နိုင်ပါသည်`
+                      : `Available exclusively for shops with ${routingStatus.minSeatsRequired}+ team seats (including Owner)`}
+                  </p>
+                </div>
+
+                {routingStatus.eligible ? (
+                  <button
+                    type="button"
+                    disabled={routingSaving || !isOwnerOrAdmin}
+                    onClick={() => handleSaveRouting({ enabled: !routingStatus.config.enabled })}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition disabled:opacity-50 ${
+                      routingStatus.config.enabled
+                        ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                        : 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                    }`}
+                  >
+                    {routingStatus.config.enabled ? (isMy ? 'ဖွင့်ထားသည် (ON)' : 'Enabled (ON)') : (isMy ? 'ပိတ်ထားသည် (OFF)' : 'Disabled (OFF)')}
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-200/80 text-slate-600 text-[11px] font-bold">
+                    <Lock size={12} />
+                    <span>5+ Seats Only</span>
+                  </span>
+                )}
+              </div>
+
+              {routingStatus.eligible && (
+                <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-2">
+                    <span className="text-slate-600 font-semibold">{isMy ? 'ခွဲဝေမှုပုံစံ:' : 'Strategy:'}</span>
+                    <button
+                      type="button"
+                      disabled={!isOwnerOrAdmin || routingSaving}
+                      onClick={() => handleSaveRouting({ strategy: 'ROUND_ROBIN' })}
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold ${
+                        routingStatus.config.strategy === 'ROUND_ROBIN'
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-white text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      {isMy ? 'အလှည့်ကျ (Round-Robin)' : 'Round-Robin'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!isOwnerOrAdmin || routingSaving}
+                      onClick={() => handleSaveRouting({ strategy: 'LEAST_BUSY' })}
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold ${
+                        routingStatus.config.strategy === 'LEAST_BUSY'
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-white text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      {isMy ? 'အလုပ်အပါးဆုံးသူ (Least-Busy)' : 'Least-Busy'}
+                    </button>
+                  </div>
+
+                  <label className="flex items-center gap-1.5 text-[11px] text-slate-700 font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!isOwnerOrAdmin || routingSaving}
+                      checked={routingStatus.config.onlyOnlineAgents}
+                      onChange={(e) => handleSaveRouting({ onlyOnlineAgents: e.target.checked })}
+                      className="w-3.5 h-3.5 rounded text-blue-600"
+                    />
+                    <span>{isMy ? 'Online ဝန်ထမ်းများဆီသာ ပို့မည်' : 'Online agents only'}</span>
+                  </label>
+                </div>
+              )}
             </div>
 
             {/* Team Members List */}

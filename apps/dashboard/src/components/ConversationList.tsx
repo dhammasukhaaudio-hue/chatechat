@@ -21,6 +21,14 @@ interface ConversationListProps {
   hasMore?: boolean;
   isLoadingMore?: boolean;
   onLoadMore?: () => void;
+  searchMessageHits?: {
+    id: string;
+    conversationId: string;
+    content: string;
+    customerName: string;
+    createdAt: string;
+  }[];
+  isSearching?: boolean;
 }
 
 export const ConversationList: React.FC<ConversationListProps> = ({
@@ -41,6 +49,8 @@ export const ConversationList: React.FC<ConversationListProps> = ({
   hasMore,
   isLoadingMore,
   onLoadMore,
+  searchMessageHits,
+  isSearching,
 }) => {
   const [internalActionId, setInternalActionId] = useState<string | null>(null);
   const currentActionId = actionMenuConvId !== undefined ? actionMenuConvId : internalActionId;
@@ -344,6 +354,30 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             >
               {isLoadingMore ? 'ဖတ်နေသည်...' : 'နောက်ထပ် Chat များ ထပ်ဖတ်မည်'}
             </button>
+          </div>
+        )}
+
+        {/* Full-Text Message Search Hits */}
+        {searchQuery.trim().length >= 2 && (isSearching || (searchMessageHits && searchMessageHits.length > 0)) && (
+          <div className="bg-slate-50/80 border-t border-slate-200 p-2.5 space-y-1.5">
+            <div className="px-1.5 flex items-center justify-between text-[11px] font-bold text-slate-500">
+              <span>🔍 မက်ဆေ့ခ်ျ ရှာဖွေမှုရလဒ်များ</span>
+              {isSearching && <span className="text-blue-600 animate-pulse">ရှာနေသည်...</span>}
+            </div>
+            {(searchMessageHits || []).map((hit) => (
+              <button
+                key={hit.id}
+                type="button"
+                onClick={() => onSelect(hit.conversationId)}
+                className="w-full text-left p-2.5 rounded-xl bg-white hover:bg-blue-50 border border-slate-200/80 transition flex flex-col gap-0.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold text-slate-800 truncate">{hit.customerName}</span>
+                  <span className="text-slate-400 shrink-0">{formatTime(hit.createdAt)}</span>
+                </div>
+                <p className="text-xs text-slate-600 line-clamp-2">{hit.content}</p>
+              </button>
+            ))}
           </div>
         )}
       </div>

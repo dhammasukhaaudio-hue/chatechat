@@ -54,8 +54,9 @@ export interface Message {
   content: string;
   mediaUrl?: string;
   isInternal: boolean;
+  readAt?: string | null;
   createdAt: string;
-  status?: 'sending' | 'sent' | 'failed';
+  status?: 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
   agent?: {
     id: string;
     name: string;

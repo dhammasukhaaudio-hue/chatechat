@@ -41,6 +41,10 @@ interface ChatAreaProps {
   hasMoreMessages?: boolean;
   isLoadingOlder?: boolean;
   onLoadOlderMessages?: () => void;
+  typingAgents?: string[];
+  onTypingChange?: (isTyping: boolean) => void;
+  onCreateCanned?: (item: { shortcut: string; title: string; content: string }) => Promise<void>;
+  onDeleteCanned?: (id: string) => Promise<void>;
 }
 
 const renderFormattedContent = (content: any, isCustomer: boolean, isBot: boolean) => {
@@ -99,6 +103,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   hasMoreMessages,
   isLoadingOlder,
   onLoadOlderMessages,
+  typingAgents = [],
+  onTypingChange,
+  onCreateCanned,
+  onDeleteCanned,
 }) => {
   const [inputText, setInputText] = useState('');
   const [isInternalNote, setIsInternalNote] = useState(false);
@@ -110,6 +118,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const [pendingPreviewUrl, setPendingPreviewUrl] = useState<string | null>(null);
   const [isUploadingMedia, setIsUploadingMedia] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const typingIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTypingEmitRef = useRef<number>(0);
 
   // Voice Recorder States
   const [isRecording, setIsRecording] = useState(false);
@@ -355,7 +365,35 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     );
   }
 
+  const triggerTypingUpdate = (nextVal: string) => {
+    setInputText(nextVal);
+    if (nextVal.startsWith('/') && !isInternalNote) {
+      setShowCannedDrawer(true);
+    } else if (showCannedDrawer && nextVal === '') {
+      setShowCannedDrawer(false);
+    }
+
+    if (!onTypingChange || isInternalNote) return;
+
+    if (typingIdleTimerRef.current) clearTimeout(typingIdleTimerRef.current);
+
+    if (nextVal.trim().length > 0) {
+      const now = Date.now();
+      if (now - lastTypingEmitRef.current > 2000) {
+        lastTypingEmitRef.current = now;
+        onTypingChange(true);
+      }
+      typingIdleTimerRef.current = setTimeout(() => {
+        onTypingChange(false);
+      }, 2500);
+    } else {
+      onTypingChange(false);
+    }
+  };
+
   const handleSend = () => {
+    if (typingIdleTimerRef.current) clearTimeout(typingIdleTimerRef.current);
+    onTypingChange?.(false);
     if (pendingFile) {
       handleSendPendingMedia();
       return;
@@ -364,6 +402,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     onSendMessage(inputText.trim(), isInternalNote);
     setInputText('');
     setIsInternalNote(false);
+    setShowCannedDrawer(false);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -651,8 +690,28 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 <div className="flex items-center gap-2 mt-1 px-0.5 text-[10px] text-slate-400">
                   {!isCustomer && (
                     <span className="inline-flex items-center gap-1">
-                      <CheckCheck size={12} className="text-blue-500" />
-                      <span>{msg.status === 'sending' ? 'ပေးပို့နေသည်...' : 'ပေးပို့ပြီး'}</span>
+                      {msg.status === 'sending' ? (
+                        <Check size={12} className="text-slate-400" />
+                      ) : msg.status === 'failed' ? (
+                        <span className="text-rose-600 font-bold">!</span>
+                      ) : msg.readAt || msg.status === 'read' ? (
+                        <CheckCheck size={12} className="text-emerald-500" />
+                      ) : msg.status === 'delivered' ? (
+                        <CheckCheck size={12} className="text-blue-500" />
+                      ) : (
+                        <CheckCheck size={12} className="text-slate-400" />
+                      )}
+                      <span>
+                        {msg.status === 'sending'
+                          ? 'ပေးပို့နေသည်...'
+                          : msg.status === 'failed'
+                          ? 'မအောင်မြင်ပါ'
+                          : msg.readAt || msg.status === 'read'
+                          ? 'ဖတ်ပြီး'
+                          : msg.status === 'delivered'
+                          ? 'ရောက်ရှိပြီး'
+                          : 'ပေးပို့ပြီး'}
+                      </span>
                     </span>
                   )}
                   {msg.content && (
@@ -678,14 +737,31 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         <div ref={messagesEndRef} />
       </div>
 
+      {/* Typing Indicator Banner */}
+      {typingAgents.length > 0 && (
+        <div className="px-4 py-1.5 bg-slate-50 border-t border-slate-100 text-[11px] text-slate-500 flex items-center gap-2">
+          <span className="flex gap-0.5">
+            <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" />
+            <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '0.15s' }} />
+            <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '0.3s' }} />
+          </span>
+          <span className="font-medium">
+            {typingAgents.join(', ')} စာရိုက်နေသည်...
+          </span>
+        </div>
+      )}
+
       {/* Canned Response Drawer */}
       {showCannedDrawer && (
         <CannedResponseDrawer
           cannedResponses={cannedResponses}
+          searchQuery={inputText}
           onSelect={(content) => {
             setInputText(content);
             setShowCannedDrawer(false);
           }}
+          onCreateCanned={onCreateCanned}
+          onDeleteCanned={onDeleteCanned}
           onClose={() => setShowCannedDrawer(false)}
         />
       )}
@@ -810,7 +886,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             >
               <textarea
                 value={inputText}
-                onChange={(e) => setInputText(e.target.value)}
+                onChange={(e) => triggerTypingUpdate(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder={
                   pendingFile

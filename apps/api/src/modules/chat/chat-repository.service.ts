@@ -797,6 +797,125 @@ class ChatRepositoryService {
       include: { identities: true },
     });
   }
+
+  public async searchChatsAndMessages(orgId: string, query: string, limit = 20) {
+    const q = (query || '').trim();
+    if (!q) {
+      return { conversations: [], messages: [] };
+    }
+    const cleanLimit = Math.max(1, Math.min(50, Number(limit) || 20));
+    const orgFilter = orgId && orgId !== 'all' ? { organizationId: orgId } : {};
+
+    const [conversations, messages] = await Promise.all([
+      prisma.conversation
+        .findMany({
+          where: {
+            ...orgFilter,
+            OR: [
+              { lastMessageSnippet: { contains: q, mode: 'insensitive' } },
+              { customer: { name: { contains: q, mode: 'insensitive' } } },
+              { customer: { phone: { contains: q, mode: 'insensitive' } } },
+              { customer: { address: { contains: q, mode: 'insensitive' } } },
+            ],
+          },
+          include: {
+            customer: { include: { identities: true } },
+            assignedAgent: { select: { id: true, name: true, avatarUrl: true } },
+          },
+          orderBy: { lastMessageAt: 'desc' },
+          take: cleanLimit,
+        })
+        .catch(() => []),
+      prisma.message
+        .findMany({
+          where: {
+            content: { contains: q, mode: 'insensitive' },
+            conversation: orgFilter,
+          },
+          include: {
+            conversation: {
+              select: {
+                id: true,
+                channelType: true,
+                customer: { select: { name: true, phone: true } },
+              },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: cleanLimit,
+        })
+        .catch(() => []),
+    ]);
+
+    return {
+      conversations,
+      messages: (messages as any[]).map((m) => ({
+        id: m.id,
+        conversationId: m.conversationId,
+        content: m.content,
+        senderType: m.senderType,
+        senderName: m.senderName,
+        isInternal: Boolean(m.isInternal),
+        createdAt: m.createdAt,
+        channelType: m.conversation?.channelType || 'TELEGRAM',
+        customerName: m.conversation?.customer?.name || m.conversation?.customer?.phone || 'Customer',
+      })),
+    };
+  }
+
+  public async bulkTagCustomers(
+    orgId: string,
+    customerIds: string[],
+    tag: string,
+    action: 'add' | 'remove' = 'add'
+  ) {
+    const cleanTag = (tag || '').trim();
+    if (!cleanTag || !Array.isArray(customerIds) || customerIds.length === 0) {
+      return { updatedCount: 0 };
+    }
+
+    const customers = await prisma.customer.findMany({
+      where: {
+        id: { in: customerIds },
+        ...(orgId && orgId !== 'all' ? { organizationId: orgId } : {}),
+      },
+      select: { id: true, tags: true },
+    });
+
+    let updatedCount = 0;
+    for (const c of customers as any[]) {
+      const currentTags: string[] = Array.isArray(c.tags) ? c.tags : [];
+      const nextTags =
+        action === 'remove'
+          ? currentTags.filter((t) => t !== cleanTag)
+          : currentTags.includes(cleanTag)
+          ? currentTags
+          : [...currentTags, cleanTag];
+
+      await prisma.customer
+        .update({
+          where: { id: c.id },
+          data: { tags: nextTags },
+        })
+        .catch(() => {});
+      updatedCount++;
+    }
+
+    return { updatedCount };
+  }
+
+  public async listCustomersForExport(orgId: string, tag?: string) {
+    const where: any = {};
+    if (orgId && orgId !== 'all') where.organizationId = orgId;
+    if (tag && tag !== 'all') where.tags = { has: tag };
+
+    return prisma.customer.findMany({
+      where,
+      include: { identities: true },
+      orderBy: { lastActiveAt: 'desc' },
+      take: 2000,
+    });
+  }
 }
 
 export const chatRepository = new ChatRepositoryService();

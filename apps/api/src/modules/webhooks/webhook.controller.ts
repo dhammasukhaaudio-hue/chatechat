@@ -6,6 +6,7 @@ import { telegramPollingService } from './telegram-polling.service';
 import { AuthTokenPayload, isSystemAdmin, requireAuth, resolveAuthorizedOrgId } from '../auth/jwt.service';
 import { chatRepository } from '../chat/chat-repository.service';
 import { inferMessageTypeFromMime, MediaService } from '../media/media.service';
+import { encryptSecret } from '../common/crypto.service';
 
 export const webhookRouter = Router();
 
@@ -447,6 +448,189 @@ webhookRouter.post(['/telegram-proxy/bot:token/sendMessage', '/telegram/proxy/se
     return res.status(result.success ? 200 : 500).json({ ok: result.success, result });
   } catch (err: any) {
     return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+/**
+ * 2b. MULTI-CHANNEL CONNECTION MANAGEMENT (MESSENGER / VIBER / TIKTOK / TELEGRAM STATUS)
+ * Placed BEFORE dynamic POST /telegram/:channelId route!
+ */
+webhookRouter.get('/channels/status', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const orgId = resolveAuthorizedOrgId(authUser, req.query.organizationId as string | undefined);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
+  try {
+    const dbChannels = await prisma.channelConnection
+      .findMany({
+        where: { organizationId: orgId },
+        select: {
+          id: true,
+          channelType: true,
+          accountName: true,
+          identifier: true,
+          isActive: true,
+          syncStatus: true,
+          metadata: true,
+          updatedAt: true,
+        },
+      })
+      .catch(() => []);
+
+    const tgStatus = telegramPollingService.getStatus(orgId);
+    const byType: Record<string, any> = {};
+    for (const ch of dbChannels as any[]) {
+      byType[ch.channelType] = ch;
+    }
+
+    if (tgStatus.isActive) {
+      byType.TELEGRAM = {
+        channelType: 'TELEGRAM',
+        accountName: tgStatus.botUsername || byType.TELEGRAM?.accountName || 'Telegram Bot',
+        identifier: tgStatus.botId || byType.TELEGRAM?.identifier || '-',
+        isActive: true,
+        syncStatus: 'HEALTHY',
+        mode: tgStatus.mode,
+        forwardWebhookUrl: tgStatus.forwardWebhookUrl,
+      };
+    }
+
+    return res.json({ success: true, organizationId: orgId, channels: byType });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+webhookRouter.post('/connect/channel', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const {
+    organizationId: reqOrg,
+    channelType,
+    accountName,
+    identifier,
+    accessToken,
+    secret,
+    verifyToken,
+    senderName,
+  } = req.body || {};
+
+  const orgId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
+  const upperType = String(channelType || '').toUpperCase();
+  if (!['MESSENGER', 'VIBER', 'TIKTOK'].includes(upperType)) {
+    return res.status(400).json({ success: false, error: 'Unsupported channelType (use MESSENGER, VIBER, or TIKTOK)' });
+  }
+  if (!accountName || !identifier || !accessToken) {
+    return res.status(400).json({ success: false, error: 'accountName, identifier, and accessToken are required' });
+  }
+
+  try {
+    await chatRepository.ensureOrganization(orgId);
+    const cleanId = String(identifier).trim();
+    const cleanToken = String(accessToken).trim();
+    const cleanSecret = secret ? String(secret).trim() : '';
+    const cleanVerify = verifyToken ? String(verifyToken).trim() : `chatechat_verify_${orgId}`;
+
+    const credentials: Record<string, any> =
+      upperType === 'MESSENGER'
+        ? {
+            pageId: cleanId,
+            pageAccessToken: encryptSecret(cleanToken),
+            ...(cleanSecret ? { appSecret: encryptSecret(cleanSecret) } : {}),
+            verifyToken: encryptSecret(cleanVerify),
+          }
+        : upperType === 'VIBER'
+        ? {
+            authToken: encryptSecret(cleanToken),
+            senderName: (senderName || accountName).toString().trim(),
+          }
+        : {
+            businessId: cleanId,
+            accessToken: encryptSecret(cleanToken),
+            ...(cleanSecret ? { clientSecret: encryptSecret(cleanSecret) } : {}),
+          };
+
+    const existing = await prisma.channelConnection.findFirst({
+      where: { organizationId: orgId, channelType: upperType as any },
+    });
+
+    const record = existing
+      ? await prisma.channelConnection.update({
+          where: { id: existing.id },
+          data: {
+            accountName: String(accountName).trim(),
+            identifier: cleanId,
+            isActive: true,
+            credentials,
+            syncStatus: 'HEALTHY',
+            lastError: null,
+          },
+        })
+      : await prisma.channelConnection.create({
+          data: {
+            id: `chan_${upperType.toLowerCase()}_${orgId}`,
+            organizationId: orgId,
+            channelType: upperType as any,
+            accountName: String(accountName).trim(),
+            identifier: cleanId,
+            isActive: true,
+            credentials,
+            syncStatus: 'HEALTHY',
+          },
+        });
+
+    const baseUrl = process.env.APP_BASE_URL || 'https://chatechat.onrender.com';
+    const webhookUrl =
+      upperType === 'MESSENGER'
+        ? `${baseUrl}/api/v1/webhooks/messenger`
+        : `${baseUrl}/api/v1/webhooks/${upperType.toLowerCase()}/${encodeURIComponent(record.id)}`;
+
+    return res.json({
+      success: true,
+      channel: {
+        id: record.id,
+        channelType: record.channelType,
+        accountName: record.accountName,
+        identifier: record.identifier,
+        isActive: record.isActive,
+        webhookUrl,
+        verifyToken: upperType === 'MESSENGER' ? cleanVerify : undefined,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to connect channel' });
+  }
+});
+
+webhookRouter.post('/disconnect/channel', requireAuth, async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { organizationId: reqOrg, channelType } = req.body || {};
+  const orgId = resolveAuthorizedOrgId(authUser, reqOrg);
+  if (!orgId) {
+    return res.status(403).json({ success: false, error: 'Forbidden organization access' });
+  }
+
+  const upperType = String(channelType || '').toUpperCase();
+  if (!['TELEGRAM', 'MESSENGER', 'VIBER', 'TIKTOK'].includes(upperType)) {
+    return res.status(400).json({ success: false, error: 'Invalid channelType' });
+  }
+
+  try {
+    if (upperType === 'TELEGRAM') {
+      telegramPollingService.stop(orgId);
+    }
+    await prisma.channelConnection.updateMany({
+      where: { organizationId: orgId, channelType: upperType as any },
+      data: { isActive: false, syncStatus: 'DISCONNECTED' },
+    });
+    return res.json({ success: true, channelType: upperType, isActive: false });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 

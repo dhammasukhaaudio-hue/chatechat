@@ -8,6 +8,7 @@ import { CustomerProfile } from '../components/CustomerProfile';
 import { CustomersView } from '../components/CustomersView';
 import { ChannelsView, getInitialChannels } from '../components/ChannelsView';
 import { AiBotView } from '../components/AiBotView';
+import { AnalyticsView } from '../components/AnalyticsView';
 import { SettingsView } from '../components/SettingsView';
 import { LoginView } from '../components/LoginView';
 import { ProfileModal } from '../components/ProfileModal';
@@ -680,6 +681,42 @@ export default function InboxPage() {
     } catch {}
   };
 
+  const fetchCannedResponses = async () => {
+    if (!getAuthToken()) return;
+    try {
+      const res = await authFetch(
+        `${getApiBaseUrl()}/api/v1/chat/canned-responses?organizationId=${encodeURIComponent(orgId)}`
+      );
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.data) && data.data.length > 0) {
+        setCannedResponses(data.data);
+      }
+    } catch {}
+  };
+
+  const handleCreateCanned = async (item: { shortcut: string; title: string; content: string }) => {
+    const res = await authFetch(`${getApiBaseUrl()}/api/v1/chat/canned-responses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ organizationId: orgId, ...item }),
+    });
+    const json = await res.json();
+    if (!res.ok || !json?.success) {
+      throw new Error(json?.error || 'Failed to save quick reply');
+    }
+    await fetchCannedResponses();
+  };
+
+  const handleDeleteCanned = async (id: string) => {
+    const res = await authFetch(
+      `${getApiBaseUrl()}/api/v1/chat/canned-responses/${encodeURIComponent(id)}?organizationId=${encodeURIComponent(orgId)}`,
+      { method: 'DELETE' }
+    );
+    if (res.ok) {
+      setCannedResponses((prev) => prev.filter((c) => c.id !== id));
+    }
+  };
+
   const fetchQuotaDetails = async () => {
     if (!getAuthToken()) return;
     try {
@@ -895,6 +932,7 @@ export default function InboxPage() {
       fetchConversations();
       fetchQuotaDetails();
       fetchCustomers();
+      fetchCannedResponses();
 
       // Request Web Notification permission when not inside Android APK
       if (typeof window !== 'undefined' && !(window as any).AndroidNativeAudio && 'Notification' in window) {
@@ -1026,7 +1064,7 @@ export default function InboxPage() {
     }
   };
 
-  const [cannedResponses] = useState<CannedResponse[]>([
+  const [cannedResponses, setCannedResponses] = useState<CannedResponse[]>([
     {
       id: 'cr_1',
       shortcut: '/kpay',
@@ -1064,6 +1102,39 @@ export default function InboxPage() {
     },
   ]);
 
+  const [typingByConv, setTypingByConv] = useState<Record<string, string[]>>({});
+  const [searchMessageHits, setSearchMessageHits] = useState<
+    { id: string; conversationId: string; content: string; customerName: string; createdAt: string }[]
+  >([]);
+  const [isSearchingMessages, setIsSearchingMessages] = useState<boolean>(false);
+
+  // Debounced full-text message search across PostgreSQL history
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!isAuthenticated || q.length < 2) {
+      setSearchMessageHits([]);
+      setIsSearchingMessages(false);
+      return;
+    }
+
+    setIsSearchingMessages(true);
+    const timer = setTimeout(() => {
+      authFetch(
+        `${getApiBaseUrl()}/api/v1/chat/search?organizationId=${encodeURIComponent(orgId)}&q=${encodeURIComponent(q)}&limit=15`
+      )
+        .then((r) => r.json())
+        .then((json) => {
+          if (json?.success && json?.data && Array.isArray(json.data.messages)) {
+            setSearchMessageHits(json.data.messages);
+          }
+        })
+        .catch(() => {})
+        .finally(() => setIsSearchingMessages(false));
+    }, 350);
+
+    return () => clearTimeout(timer);
+  }, [searchQuery, orgId, isAuthenticated]);
+
   // Dynamic quota details loaded from backend & connected channels
   const [activeChannelsCount, setActiveChannelsCount] = useState<number>(0);
   const [quotaDetails, setQuotaDetails] = useState<ChannelQuotaDetails>({
@@ -1085,7 +1156,7 @@ export default function InboxPage() {
   });
 
   // Socket.IO hook for real-time live events (authenticated with JWT, isolated per organization)
-  const { sendOutgoingMessage, joinConversation } = useSocket({
+  const { sendOutgoingMessage, joinConversation, emitTyping } = useSocket({
     organizationId: orgId,
     agentId: currentUser?.id || 'agent_1',
     token: isAuthenticated ? authToken : null,
@@ -1094,6 +1165,44 @@ export default function InboxPage() {
       if (activeConvIdRef.current) {
         fetchMessagesForConversation(activeConvIdRef.current);
       }
+    },
+    onAgentTyping: (data) => {
+      if (!data?.conversationId || !data?.agentName) return;
+      if (data.agentId && data.agentId === currentUser?.id) return;
+      const convId = data.conversationId;
+      const name = data.agentName;
+      setTypingByConv((prev) => {
+        const list = prev[convId] || [];
+        if (data.isTyping === false) {
+          return { ...prev, [convId]: list.filter((n) => n !== name) };
+        }
+        if (list.includes(name)) return prev;
+        return { ...prev, [convId]: [...list, name] };
+      });
+      if (data.isTyping !== false) {
+        setTimeout(() => {
+          setTypingByConv((prev) => {
+            const list = prev[convId] || [];
+            if (!list.includes(name)) return prev;
+            return { ...prev, [convId]: list.filter((n) => n !== name) };
+          });
+        }, 4000);
+      }
+    },
+    onMessageDelivered: (data) => {
+      if (!data?.conversationId) return;
+      const convId = data.conversationId;
+      setMessages((prev) => {
+        const list = prev[convId];
+        if (!list) return prev;
+        const updated = list.map((m) =>
+          (data.messageId && m.id === data.messageId) ||
+          (data.clientMessageId && (m.id === data.clientMessageId || m.clientMessageId === data.clientMessageId))
+            ? { ...m, status: 'delivered' as const }
+            : m
+        );
+        return { ...prev, [convId]: updated };
+      });
     },
     onIncomingMessage: (data) => {
       const { message, conversation } = data;
@@ -1363,6 +1472,37 @@ export default function InboxPage() {
           clientMessageId,
         });
       }
+    } else {
+      // Internal Team Note: persist privately to backend PostgreSQL, never send externally
+      const targetConvId = activeConversationId;
+      authFetch(`${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(targetConvId)}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content,
+          type: 'NOTE',
+          isInternal: true,
+          agentId: senderId,
+          agentName: senderName,
+        }),
+      })
+        .then((r) => r.json())
+        .then((resData) => {
+          if (resData?.success && resData?.data) {
+            setMessages((prev) => {
+              const list = prev[targetConvId] || [];
+              const updatedList = list.map((m) =>
+                m.id === clientMessageId || m.clientMessageId === clientMessageId
+                  ? { ...resData.data, clientMessageId, status: 'sent' as const }
+                  : m
+              );
+              const next = { ...prev, [targetConvId]: updatedList };
+              try { localStorage.setItem(msgStorageKey, JSON.stringify(next)); } catch {}
+              return next;
+            });
+          }
+        })
+        .catch(() => {});
     }
   };
 
@@ -1948,6 +2088,8 @@ export default function InboxPage() {
                   onLoadMore={() => {
                     if (convNextCursor) fetchConversations(convNextCursor);
                   }}
+                  searchMessageHits={searchMessageHits}
+                  isSearching={isSearchingMessages}
                 />
               </div>
 
@@ -1974,6 +2116,12 @@ export default function InboxPage() {
                       fetchMessagesForConversation(activeConversationId, msgCursorByConv[activeConversationId] || undefined);
                     }
                   }}
+                  typingAgents={activeConversationId ? typingByConv[activeConversationId] || [] : []}
+                  onTypingChange={(isTyping) => {
+                    if (activeConversationId) emitTyping(activeConversationId, isTyping);
+                  }}
+                  onCreateCanned={handleCreateCanned}
+                  onDeleteCanned={handleDeleteCanned}
                 />
               </div>
 
@@ -2109,6 +2257,13 @@ export default function InboxPage() {
           {activeNav === 'ai' && (
             <div className="flex-1 h-full overflow-y-auto pb-16 lg:pb-0">
               <AiBotView lang={lang} organizationId={orgId} />
+            </div>
+          )}
+
+          {/* 4b. Live Analytics & Reports View */}
+          {activeNav === 'analytics' && (
+            <div className="flex-1 h-full overflow-y-auto pb-16 lg:pb-0 flex">
+              <AnalyticsView organizationId={orgId} lang={lang} />
             </div>
           )}
 

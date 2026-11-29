@@ -8,6 +8,8 @@ import { IChannelAdapter } from './adapters/base.adapter';
 import { SubscriptionQuotaService } from '../subscriptions/quota.service';
 import { GeminiService } from '../ai/gemini.service';
 import { PushService } from '../push/push.service';
+import { decryptCredentialsMap } from '../common/crypto.service';
+import { RoutingService } from '../chat/routing.service';
 
 export class WebhookService {
   private static adapters: Record<ChannelType, IChannelAdapter> = {
@@ -62,7 +64,7 @@ export class WebhookService {
 
     // 3. Verify Signature / Security Token
     const adapter = this.adapters[channelType];
-    const credentials = (channel.credentials as Record<string, any>) || {};
+    const credentials = decryptCredentialsMap((channel.credentials as Record<string, any>) || {});
     const isValid = adapter.verifyWebhook(headers, rawBody, credentials);
 
     if (!isValid) {
@@ -209,6 +211,7 @@ export class WebhookService {
           lastMessageAt: msg.timestamp,
         },
       });
+      RoutingService.autoAssignIfEligible(orgId, conversation.id).catch(() => {});
     } else {
       // Increment unread count & update snippet
       await prisma.conversation.update({

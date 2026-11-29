@@ -11,6 +11,9 @@ interface UseSocketProps {
   onOutgoingMessage?: (data: any) => void;
   onConversationAssigned?: (data: any) => void;
   onConversationResolved?: (data: any) => void;
+  onAgentTyping?: (data: { conversationId: string; agentId?: string; agentName?: string; isTyping?: boolean }) => void;
+  onMessageDelivered?: (data: { conversationId: string; messageId?: string; clientMessageId?: string; deliveredAt?: string }) => void;
+  onAgentStatusUpdate?: (data: { organizationId: string; onlineAgentIds: string[] }) => void;
   onReconnect?: () => void;
 }
 
@@ -22,6 +25,9 @@ export function useSocket({
   onOutgoingMessage,
   onConversationAssigned,
   onConversationResolved,
+  onAgentTyping,
+  onMessageDelivered,
+  onAgentStatusUpdate,
   onReconnect,
 }: UseSocketProps) {
   const socketRef = useRef<Socket | null>(null);
@@ -38,6 +44,15 @@ export function useSocket({
 
   const onConversationResolvedRef = useRef(onConversationResolved);
   onConversationResolvedRef.current = onConversationResolved;
+
+  const onAgentTypingRef = useRef(onAgentTyping);
+  onAgentTypingRef.current = onAgentTyping;
+
+  const onMessageDeliveredRef = useRef(onMessageDelivered);
+  onMessageDeliveredRef.current = onMessageDelivered;
+
+  const onAgentStatusUpdateRef = useRef(onAgentStatusUpdate);
+  onAgentStatusUpdateRef.current = onAgentStatusUpdate;
 
   const onReconnectRef = useRef(onReconnect);
   onReconnectRef.current = onReconnect;
@@ -88,11 +103,26 @@ export function useSocket({
       if (onConversationResolvedRef.current) onConversationResolvedRef.current(data);
     });
 
+    socket.on(SOCKET_EVENTS.AGENT_TYPING, (data) => {
+      onAgentTypingRef.current?.(data);
+    });
+
+    socket.on(SOCKET_EVENTS.MESSAGE_DELIVERED, (data) => {
+      onMessageDeliveredRef.current?.(data);
+    });
+
+    socket.on(SOCKET_EVENTS.AGENT_STATUS_UPDATE, (data) => {
+      onAgentStatusUpdateRef.current?.(data);
+    });
+
     return () => {
       socket.off('chat:incoming_message', handleIncoming);
       socket.off('chat:outgoing_message', handleOutgoing);
       socket.off(SOCKET_EVENTS.CONVERSATION_ASSIGNED);
       socket.off(SOCKET_EVENTS.CONVERSATION_RESOLVED);
+      socket.off(SOCKET_EVENTS.AGENT_TYPING);
+      socket.off(SOCKET_EVENTS.MESSAGE_DELIVERED);
+      socket.off(SOCKET_EVENTS.AGENT_STATUS_UPDATE);
       socket.disconnect();
     };
   }, [organizationId, agentId, token]);
@@ -103,6 +133,10 @@ export function useSocket({
 
   const leaveConversation = (conversationId: string) => {
     socketRef.current?.emit(SOCKET_EVENTS.AGENT_LEAVE_CONVERSATION, { conversationId });
+  };
+
+  const emitTyping = (conversationId: string, isTyping: boolean) => {
+    socketRef.current?.emit(SOCKET_EVENTS.AGENT_TYPING, { conversationId, isTyping });
   };
 
   const sendOutgoingMessage = (payload: {
@@ -120,6 +154,7 @@ export function useSocket({
     socket: socketRef.current,
     joinConversation,
     leaveConversation,
+    emitTyping,
     sendOutgoingMessage,
   };
 }

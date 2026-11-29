@@ -15,6 +15,7 @@ import {
   ChevronUp,
   ChevronDown,
   Building,
+  BarChart3,
 } from 'lucide-react';
 import { ChateChatLogo } from './ChateChatLogo';
 import { ChannelQuotaDetails } from '../types';
@@ -182,6 +183,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
           >
             <Bot size={18} />
             <span>{t.navAi}</span>
+          </button>
+
+          {/* 4b. Analytics & Reports */}
+          <button
+            onClick={() => handleNavClick('analytics')}
+            className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+              activeNav === 'analytics'
+                ? 'bg-blue-600 text-white font-bold'
+                : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+            }`}
+          >
+            <BarChart3 size={18} />
+            <span>{t.navAnalytics}</span>
           </button>
 
           {/* 5. Settings Accordion Dropdown */}
