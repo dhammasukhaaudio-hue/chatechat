@@ -27,6 +27,7 @@ import { getAdminPortalHtml } from './modules/admin/admin-view';
 import { SOCKET_EVENTS } from '@chatechat/shared-types';
 import { OutboundService } from './modules/chat/outbound.service';
 import { telegramPollingService } from './modules/webhooks/telegram-polling.service';
+import { telegramOtpService } from './modules/auth/telegram-otp.service';
 import { extractTelegramChatId } from './modules/chat/chat-repository.service';
 import { AuthTokenPayload, resolveAuthorizedOrgId, verifyAuthToken } from './modules/auth/jwt.service';
 import { PersistentStore } from './modules/common/persistent-store.service';
@@ -111,6 +112,8 @@ const apiRateLimiter = rateLimit({
   legacyHeaders: false,
   skip: (req) =>
     req.path.startsWith('/media') ||
+    req.path === '/auth/telegram-otp/webhook' ||
+    req.path === '/auth/otp-status' ||
     req.path === '/webhooks/messenger' ||
     req.path.startsWith('/webhooks/viber/') ||
     req.path.startsWith('/webhooks/tiktok/') ||
@@ -457,6 +460,7 @@ server.listen(PORT, () => {
   console.log(`🤖 Gemini Burmese AI Assistant: http://localhost:${PORT}/api/v1/ai`);
 
   PersistentStore.ensurePhase2Tables().catch(() => {});
+  telegramOtpService.init().catch((e) => console.warn('⚠️ Telegram OTP init warning:', e?.message));
   if (process.env.DISABLE_TELEGRAM_POLLING !== 'true') {
     telegramPollingService.autoResume(io);
   } else {

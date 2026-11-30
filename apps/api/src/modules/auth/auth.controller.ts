@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import { Request, Response, Router } from 'express';
 import {
   userStore,
@@ -13,16 +12,9 @@ import {
   requireAuth,
   signAuthToken,
 } from './jwt.service';
+import { telegramOtpService } from './telegram-otp.service';
 
 export const authRouter = Router();
-
-// In-memory OTP store: identifier -> { code, expiresAt, attempts, method }
-const activeOtps = new Map<
-  string,
-  { code: string; expiresAt: number; attempts: number; method: 'TELEGRAM' | 'SMS' }
->();
-
-const MAX_OTP_ATTEMPTS = 5;
 
 function buildAuthPayload(user: StoredUser): AuthTokenPayload {
   const orgId =
@@ -58,18 +50,59 @@ function formatUserResponse(user: StoredUser) {
     userType: safe.userType || 'APP',
     status: safe.status,
     telegramUsername: safe.telegramUsername || '',
+    telegramLinked: Boolean(safe.telegramChatId),
     shopName: safe.shopName || `${safe.name}'s Shop`,
     organizationId: orgId,
     organizationName: safe.shopName || `${safe.name}'s Shop`,
   };
 }
 
-function timingSafeOtpEqual(inputCode: string, expectedCode: string): boolean {
-  const a = Buffer.from(inputCode.trim(), 'utf8');
-  const b = Buffer.from(expectedCode.trim(), 'utf8');
-  if (a.length !== b.length || a.length === 0) return false;
-  return crypto.timingSafeEqual(a, b);
-}
+/**
+ * 0. Telegram OTP Bot Status, Webhook Callback, Session Poll & Profile Link
+ */
+authRouter.get('/telegram-otp/status', (_req: Request, res: Response) => {
+  return res.json({
+    success: true,
+    configured: telegramOtpService.isConfigured(),
+    botUsername: telegramOtpService.getBotUsername(),
+  });
+});
+
+authRouter.post('/telegram-otp/webhook', (req: Request, res: Response) => {
+  const providedSecret = (req.headers['x-telegram-bot-api-secret-token'] || '').toString();
+  if (!telegramOtpService.verifyWebhookSecret(providedSecret)) {
+    return res.status(403).json({ ok: false, error: 'Invalid Telegram OTP webhook secret' });
+  }
+  res.status(200).json({ ok: true });
+  telegramOtpService.handleUpdate(req.body).catch((e) => {
+    console.warn('⚠️ [TELEGRAM OTP WEBHOOK] Error:', e?.message);
+  });
+});
+
+authRouter.get('/otp-status', (req: Request, res: Response) => {
+  const token = String(req.query.token || '').trim();
+  return res.json({
+    success: true,
+    ...telegramOtpService.getSessionStatus(token),
+  });
+});
+
+authRouter.post('/telegram/link-request', requireAuth, async (req: Request, res: Response) => {
+  await userStore.ready;
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  if (!telegramOtpService.isConfigured()) {
+    return res.status(503).json({
+      success: false,
+      error: 'Telegram OTP Bot ကို Render တွင် ချိတ်ဆက်မထားရသေးပါ (TELEGRAM_OTP_BOT_TOKEN စစ်ဆေးပါ)',
+    });
+  }
+  const sessionInfo = telegramOtpService.createProfileLinkSession(authUser.userId, authUser.name);
+  return res.json({
+    success: true,
+    ...sessionInfo,
+    message: `Telegram Bot (${sessionInfo.botUsername}) ကို ဖွင့်ပြီး Start နှိပ်၍ ချိတ်ဆက်ပါ`,
+  });
+});
 
 /**
  * 1. Admin Login (Backend Portal)
@@ -176,10 +209,18 @@ authRouter.post('/login', async (req: Request, res: Response) => {
 });
 
 /**
- * 2b. Direct Shop Owner Registration (No OTP bypass)
+ * 2b. Direct Shop Owner Registration (Blocked when Telegram OTP Bot is configured)
  */
 authRouter.post('/register', async (req: Request, res: Response) => {
   await userStore.ready;
+  if (telegramOtpService.isConfigured()) {
+    return res.status(400).json({
+      success: false,
+      code: 'OTP_REQUIRED',
+      error: 'အကောင့်သစ်ဖွင့်ရန် Telegram OTP ဖြင့် အတည်ပြုရန် လိုအပ်ပါသည်',
+    });
+  }
+
   const { name, shopName, email, phone, password } = req.body || {};
 
   const cleanName = (name || '').toString().trim();
@@ -244,118 +285,131 @@ authRouter.post('/register', async (req: Request, res: Response) => {
 });
 
 /**
- * 3. Frontend Sign Up - Step 1: Request Verification Code via Telegram or SMS
+ * 3. Frontend Sign Up - Step 1: Request Real Telegram OTP Deep-Link Session
  */
-authRouter.post(['/signup/request-code', '/register/request-code'], (req: Request, res: Response) => {
-  const { name, email, phone, method = 'TELEGRAM' } = req.body || {};
+authRouter.post(['/signup/request-code', '/register/request-code'], async (req: Request, res: Response) => {
+  await userStore.ready;
+  const { name, shopName, email, phone, password } = req.body || {};
 
-  if (!name || (!email && !phone)) {
+  const cleanName = (name || '').toString().trim();
+  const cleanEmail = (email || '').toString().trim().toLowerCase();
+  const cleanPhone = (phone || '').toString().trim();
+  const cleanPass = (password || '').toString();
+
+  if (!cleanName || (!cleanEmail && !cleanPhone)) {
     return res.status(400).json({
       success: false,
       error: 'အမည်နှင့် အကောင့်ဖွင့်ရန် Email သို့မဟုတ် Phone နံပါတ် ထည့်သွင်းရန် လိုအပ်ပါသည်',
     });
   }
 
-  const cleanIdentifier = (email || phone).toString().trim().toLowerCase();
-  const otpCode = crypto.randomInt(100000, 999999).toString();
-  const expiresAt = Date.now() + 5 * 60 * 1000;
-  const upperMethod = method.toString().toUpperCase() === 'SMS' ? 'SMS' : 'TELEGRAM';
-
-  activeOtps.set(cleanIdentifier, {
-    code: otpCode,
-    expiresAt,
-    attempts: 0,
-    method: upperMethod,
-  });
-
-  const targetRecipient =
-    upperMethod === 'TELEGRAM'
-      ? `@${name.toString().replace(/\s+/g, '_')}_bot (Telegram Verification Bot)`
-      : `${phone || '09*****'} (SMS OTP Gateway)`;
-
-  console.log(`📱 [SIGNUP OTP DISPATCH] Sent via ${upperMethod} to ${targetRecipient}`);
-
-  const responsePayload: Record<string, any> = {
-    success: true,
-    message: `${upperMethod === 'TELEGRAM' ? 'Telegram Bot မှတဆင့်' : 'ဖုန်း SMS မှတဆင့်'} စစ်ဆေးချက် ၆ လုံးကုဒ် ပေးပို့ပြီးပါပြီ`,
-    method: upperMethod,
-    recipient: targetRecipient,
-  };
-
-  if (process.env.ALLOW_DEV_OTP === 'true' && process.env.NODE_ENV !== 'production') {
-    responsePayload.devCode = otpCode;
+  if (cleanPass && cleanPass.length < 6) {
+    return res.status(400).json({
+      success: false,
+      error: 'စကားဝှက်သည် အနည်းဆုံး စာလုံး ၆ လုံး ရှိရပါမည်',
+    });
   }
 
-  return res.json(responsePayload);
+  const effectiveEmail = cleanEmail || `${cleanPhone.replace(/[^0-9]/g, '')}@chatechat.com`;
+  if (userStore.findByIdentifier(effectiveEmail) || (cleanPhone && userStore.findByIdentifier(cleanPhone))) {
+    return res.status(409).json({
+      success: false,
+      error: 'ဤ Email သို့မဟုတ် ဖုန်းနံပါတ်ဖြင့် အကောင့်ရှိပြီးသား ဖြစ်ပါသည်',
+    });
+  }
+
+  if (!telegramOtpService.isConfigured()) {
+    return res.status(503).json({
+      success: false,
+      error: 'Telegram OTP Bot ကို Server တွင် ချိတ်ဆက်မထားရသေးပါ (TELEGRAM_OTP_BOT_TOKEN စစ်ဆေးပါ)',
+    });
+  }
+
+  const sessionInfo = telegramOtpService.createSignupSession({
+    name: cleanName,
+    shopName: (shopName || `${cleanName}'s Shop`).toString().trim(),
+    email: effectiveEmail,
+    phone: cleanPhone,
+    password: cleanPass,
+  });
+
+  return res.json({
+    success: true,
+    ...sessionInfo,
+    message: `Telegram Bot (${sessionInfo.botUsername}) ကို ဖွင့်ပြီး Start နှိပ်၍ ၆ လုံး OTP ကုဒ် ရယူပါ`,
+  });
 });
 
 /**
- * 4. Frontend Sign Up - Step 2: Verify Code & Complete Registration
+ * 4. Frontend Sign Up - Step 2: Verify Telegram OTP & Complete Registration
  */
 authRouter.post(['/signup/verify-code', '/register/verify-code'], async (req: Request, res: Response) => {
   await userStore.ready;
-  const { name, email, phone, password, code, shopName } = req.body || {};
+  const { sessionToken, name, email, phone, password, code, shopName } = req.body || {};
   const cleanIdentifier = (email || phone || '').toString().trim().toLowerCase();
 
-  if (!cleanIdentifier || !code) {
+  if (!code || (!sessionToken && !cleanIdentifier)) {
     return res.status(400).json({
       success: false,
       error: 'စစ်ဆေးချက် ၆ လုံးကုဒ် ထည့်သွင်းရန် လိုအပ်ပါသည်',
     });
   }
 
-  const storedOtp = activeOtps.get(cleanIdentifier);
-  if (!storedOtp || storedOtp.expiresAt < Date.now()) {
-    activeOtps.delete(cleanIdentifier);
+  const verified = telegramOtpService.verifySignupOtp(sessionToken, cleanIdentifier, code.toString());
+  if (!verified.ok) {
+    return res.status(verified.status).json({
+      success: false,
+      code: verified.code,
+      error: verified.error,
+    });
+  }
+
+  const finalName = (verified.pendingSignup.name || name || 'Shop Owner').toString().trim();
+  const finalPhone = (verified.pendingSignup.phone || phone || '').toString().trim();
+  const finalEmail = (
+    verified.pendingSignup.email ||
+    email ||
+    `${finalPhone.replace(/[^0-9]/g, '')}@chatechat.com`
+  )
+    .toString()
+    .trim()
+    .toLowerCase();
+  const finalPassword = (verified.pendingSignup.password || password || '').toString();
+
+  if (finalPassword.length < 6) {
     return res.status(400).json({
       success: false,
-      error: 'OTP ကုဒ် သက်တမ်းကုန်ဆုံးသွားပါပြီ။ ကုဒ်အသစ် ပြန်လည်တောင်းဆိုပါ',
+      error: 'စကားဝှက်သည် အနည်းဆုံး စာလုံး ၆ လုံး ရှိရပါမည်',
     });
   }
 
-  if (storedOtp.attempts >= MAX_OTP_ATTEMPTS) {
-    activeOtps.delete(cleanIdentifier);
-    return res.status(429).json({
-      success: false,
-      error: 'OTP မှားယွင်းမှု အကြိမ်ရေ များသွားပါသဖြင့် ကုဒ်အသစ် ပြန်လည်တောင်းဆိုပါ',
-    });
-  }
-
-  if (!timingSafeOtpEqual(code.toString(), storedOtp.code)) {
-    storedOtp.attempts += 1;
-    return res.status(400).json({
-      success: false,
-      error: 'Verification Code မှားယွင်းနေပါသည်',
-    });
-  }
-
-  activeOtps.delete(cleanIdentifier);
-
-  const effectiveEmail = (email || `${phone}@chatechat.com`).toString().trim().toLowerCase();
-  if (userStore.findByIdentifier(effectiveEmail)) {
+  if (userStore.findByIdentifier(finalEmail) || (finalPhone && userStore.findByIdentifier(finalPhone))) {
     return res.status(409).json({
       success: false,
-      error: 'ဤ Email ဖြင့် အကောင့်ရှိပြီးသား ဖြစ်ပါသည်',
+      error: 'ဤ Email သို့မဟုတ် ဖုန်းနံပါတ်ဖြင့် အကောင့်ရှိပြီးသား ဖြစ်ပါသည်',
     });
   }
 
-  const shop = (shopName || `${name || 'My'}'s Shop`).toString().trim();
-  const orgSlug = `org_${(name || 'shop').toString().toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
+  const shop = (verified.pendingSignup.shopName || shopName || `${finalName}'s Shop`).toString().trim();
+  const baseSlug = finalName.toLowerCase().replace(/[^a-z0-9]/g, '_') || 'shop';
+  const orgId = `org_${baseSlug}_${Date.now().toString().slice(-4)}`;
 
   try {
     const created = userStore.createUser({
-      name: (name || 'Shop Owner').toString(),
-      email: effectiveEmail,
-      phone: (phone || '').toString(),
-      password: (password || '').toString() || crypto.randomBytes(12).toString('hex'),
+      name: finalName,
+      email: finalEmail,
+      phone: finalPhone,
+      password: finalPassword,
       userType: 'APP',
       role: 'SHOP_OWNER',
       shopName: shop,
-      organizationId: orgSlug,
+      organizationId: orgId,
+      telegramChatId: verified.telegramChatId,
+      telegramUsername: verified.telegramUsername,
     });
 
     const token = signAuthToken(buildAuthPayload(created));
-    console.log(`✅ [SIGNUP SUCCESS] New Shop Owner registered: ${created.name} (${created.email}) - Shop: ${shop}`);
+    console.log(`✅ [SIGNUP SUCCESS] New Shop Owner verified via Telegram OTP: ${created.name} (${created.email}) - Shop: ${shop}`);
 
     return res.status(201).json({
       success: true,
@@ -420,7 +474,7 @@ authRouter.post('/change-password', requireAuth, async (req: Request, res: Respo
 });
 
 /**
- * 6. Reset Password via Telegram OTP - Step 1: Request OTP
+ * 6. Reset Password via Real Telegram OTP - Step 1: Request & Dispatch OTP
  */
 authRouter.post('/reset-password/request-otp', async (req: Request, res: Response) => {
   await userStore.ready;
@@ -429,7 +483,7 @@ authRouter.post('/reset-password/request-otp', async (req: Request, res: Respons
   if (!identifier) {
     return res.status(400).json({
       success: false,
-      error: 'အကောင့်ဖွင့်ထားသော Email သို့မဟုတ် Phone နံပါတ် ထည့်သွင်းပါ',
+      error: 'အကောင့်ဖွင့်ထားသော Email, Username သို့မဟုတ် Phone နံပါတ် ထည့်သွင်းပါ',
     });
   }
 
@@ -437,49 +491,57 @@ authRouter.post('/reset-password/request-otp', async (req: Request, res: Respons
   const user = userStore.findByIdentifier(cleanId);
 
   if (!user) {
-    // Return uniform response without leaking user existence
-    return res.json({
-      success: true,
-      message: 'အကောင့်ရှိပါက စကားဝှက် ပြန်လည်သတ်မှတ်ရန် OTP ကုဒ်အား ပေးပို့ပြီး ဖြစ်ပါသည်',
+    return res.status(404).json({
+      success: false,
+      error: 'ဤ Email / ဖုန်းနံပါတ်ဖြင့် အကောင့် ရှာမတွေ့ပါ',
     });
   }
 
-  const otpCode = crypto.randomInt(100000, 999999).toString();
-  const expiresAt = Date.now() + 5 * 60 * 1000;
-
-  activeOtps.set(cleanId, {
-    code: otpCode,
-    expiresAt,
-    attempts: 0,
-    method: 'TELEGRAM',
-  });
-
-  const recipientBot = user.telegramUsername || `@${user.name.replace(/\s+/g, '_')}_bot`;
-  console.log(`🔑 [RESET PASSWORD OTP] Generated OTP for user ${user.id} (${recipientBot})`);
-
-  const responsePayload: Record<string, any> = {
-    success: true,
-    message: `စကားဝှက် ပြန်လည်သတ်မှတ်ရန် ၆ လုံးကုဒ် (OTP) အား Telegram (${recipientBot}) ထံ ပေးပို့လိုက်ပါပြီ`,
-    recipient: recipientBot,
-  };
-
-  if (process.env.ALLOW_DEV_OTP === 'true' && process.env.NODE_ENV !== 'production') {
-    responsePayload.devCode = otpCode;
+  if (!user.telegramChatId) {
+    return res.status(400).json({
+      success: false,
+      code: 'TELEGRAM_NOT_LINKED',
+      error:
+        'ဤအကောင့်တွင် Telegram မချိတ်ဆက်ရသေးပါ။ Login ဝင်ပြီး Profile တွင် Telegram ချိတ်ဆက်ထားပါ (သို့မဟုတ် Admin ထံ ဆက်သွယ်ပါ)',
+    });
   }
 
-  return res.json(responsePayload);
+  if (!telegramOtpService.isConfigured()) {
+    return res.status(503).json({
+      success: false,
+      error: 'Telegram OTP Bot ကို Server တွင် ချိတ်ဆက်မထားရသေးပါ (TELEGRAM_OTP_BOT_TOKEN စစ်ဆေးပါ)',
+    });
+  }
+
+  const result = await telegramOtpService.createResetSession(user);
+  if (!result.ok || !result.sessionToken) {
+    return res.status(502).json({
+      success: false,
+      error:
+        result.error ||
+        `Telegram Bot (${telegramOtpService.getBotUsername() || 'OTP Bot'}) သို့ OTP ပေးပို့၍ မရပါ။ Bot ကို Unblock လုပ်ပြီး ပြန်စမ်းပါ`,
+    });
+  }
+
+  return res.json({
+    success: true,
+    sessionToken: result.sessionToken,
+    recipient: result.recipient,
+    expiresInSeconds: result.expiresInSeconds,
+    message: `စကားဝှက် ပြန်လည်သတ်မှတ်ရန် ၆ လုံးကုဒ် (OTP) အား Telegram (${result.recipient}) ထံ ပေးပို့လိုက်ပါပြီ`,
+  });
 });
 
 /**
- * 7. Reset Password via Telegram OTP - Step 2: Verify & Apply New Password
+ * 7. Reset Password via Real Telegram OTP - Step 2: Verify & Apply New Password
  */
 authRouter.post(
   ['/reset-password/verify-and-reset', '/reset-password/verify'],
   async (req: Request, res: Response) => {
     await userStore.ready;
-    const { identifier, code, newPassword } = req.body || {};
+    const { sessionToken, identifier, code, newPassword } = req.body || {};
 
-    if (!identifier || !code || !newPassword) {
+    if (!code || !newPassword || (!sessionToken && !identifier)) {
       return res.status(400).json({
         success: false,
         error: 'Identifier, OTP Code နှင့် စကားဝှက် အသစ် ထည့်သွင်းရန် လိုအပ်ပါသည်',
@@ -493,36 +555,18 @@ authRouter.post(
       });
     }
 
-    const cleanId = identifier.toString().trim().toLowerCase();
-    const storedOtp = activeOtps.get(cleanId);
-
-    if (!storedOtp || storedOtp.expiresAt < Date.now()) {
-      activeOtps.delete(cleanId);
-      return res.status(400).json({
+    const cleanId = (identifier || '').toString().trim().toLowerCase();
+    const verified = telegramOtpService.verifyResetOtp(sessionToken, cleanId, code.toString());
+    if (!verified.ok) {
+      return res.status(verified.status).json({
         success: false,
-        error: 'OTP ကုဒ် သက်တမ်းကုန်ဆုံးသွားပါပြီ။ ကုဒ်အသစ် ပြန်လည်တောင်းဆိုပါ',
+        code: verified.code,
+        error: verified.error,
       });
     }
 
-    if (storedOtp.attempts >= MAX_OTP_ATTEMPTS) {
-      activeOtps.delete(cleanId);
-      return res.status(429).json({
-        success: false,
-        error: 'OTP မှားယွင်းမှု အကြိမ်ရေ များသွားပါသဖြင့် ကုဒ်အသစ် ပြန်လည်တောင်းဆိုပါ',
-      });
-    }
-
-    if (!timingSafeOtpEqual(code.toString(), storedOtp.code)) {
-      storedOtp.attempts += 1;
-      return res.status(400).json({
-        success: false,
-        error: 'OTP Code မှားယွင်းနေပါသည်',
-      });
-    }
-
-    activeOtps.delete(cleanId);
-
-    const updatedUser = userStore.resetPasswordByIdentifier(cleanId, newPassword.toString());
+    const ok = userStore.updatePassword(verified.userId, newPassword.toString());
+    const updatedUser = ok ? userStore.getById(verified.userId) : undefined;
     if (!updatedUser) {
       return res.status(404).json({
         success: false,
@@ -530,7 +574,7 @@ authRouter.post(
       });
     }
 
-    console.log(`✅ [PASSWORD RESET SUCCESS] User ${updatedUser.name} reset password successfully`);
+    console.log(`✅ [PASSWORD RESET SUCCESS] User ${updatedUser.name} reset password via Telegram OTP`);
 
     return res.json({
       success: true,

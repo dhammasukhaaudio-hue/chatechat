@@ -9,6 +9,10 @@ import {
   UserPlus,
   X,
   Info,
+  Send,
+  CheckCircle,
+  ExternalLink,
+  ArrowLeft,
 } from 'lucide-react';
 import { ChateChatLogo } from './ChateChatLogo';
 import { getApiBaseUrl } from '../lib/api-config';
@@ -53,6 +57,13 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [signupEmail, setSignupEmail] = useState('');
   const [signupPhone, setSignupPhone] = useState('');
   const [signupPassword, setSignupPassword] = useState('');
+  const [signupStep, setSignupStep] = useState<1 | 2>(1);
+  const [signupSessionToken, setSignupSessionToken] = useState('');
+  const [signupDeepLink, setSignupDeepLink] = useState('');
+  const [signupBotUsername, setSignupBotUsername] = useState('');
+  const [signupOtpDispatched, setSignupOtpDispatched] = useState(false);
+  const [signupTelegramUsername, setSignupTelegramUsername] = useState<string | null>(null);
+  const [signupOtpCode, setSignupOtpCode] = useState('');
 
   // Status
   const [loading, setLoading] = useState(false);
@@ -61,12 +72,33 @@ export const LoginView: React.FC<LoginViewProps> = ({
   // Forgot Password Modal State
   const [isForgotModalOpen, setIsForgotModalOpen] = useState(false);
   const [forgotIdentifier, setForgotIdentifier] = useState('');
+  const [forgotSessionToken, setForgotSessionToken] = useState('');
+  const [forgotRecipient, setForgotRecipient] = useState('');
   const [forgotCode, setForgotCode] = useState('');
   const [forgotNewPass, setForgotNewPass] = useState('');
   const [forgotStep, setForgotStep] = useState<1 | 2>(1);
   const [forgotLoading, setForgotLoading] = useState(false);
   const [forgotSuccess, setForgotSuccess] = useState<string | null>(null);
   const [forgotError, setForgotError] = useState<string | null>(null);
+
+  // Poll Telegram OTP dispatch status automatically while waiting on Signup Step 2
+  useEffect(() => {
+    if (mode !== 'SIGNUP' || signupStep !== 2 || !signupSessionToken || signupOtpDispatched) {
+      return;
+    }
+    const timer = setInterval(() => {
+      fetch(`${getApiBaseUrl()}/api/v1/auth/otp-status?token=${encodeURIComponent(signupSessionToken)}`)
+        .then((r) => r.json())
+        .then((d) => {
+          if (d?.success && d.dispatched) {
+            setSignupOtpDispatched(true);
+            if (d.telegramUsername) setSignupTelegramUsername(d.telegramUsername);
+          }
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [mode, signupStep, signupSessionToken, signupOtpDispatched]);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -106,7 +138,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
   };
 
-  const handleDirectSignup = async (e: React.FormEvent) => {
+  const handleRequestSignupOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!signupName.trim() || !signupPassword) {
       setError('အမည်နှင့် စကားဝှက် ထည့်သွင်းပါ');
@@ -125,7 +157,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     setError(null);
 
     try {
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/register`, {
+      const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/signup/request-code`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -138,8 +170,47 @@ export const LoginView: React.FC<LoginViewProps> = ({
       });
 
       const data = await res.json();
+      if (!res.ok || !data.success || !data.sessionToken) {
+        throw new Error(data.error || 'Telegram OTP တောင်းဆိုမှု မအောင်မြင်ပါ');
+      }
+
+      setSignupSessionToken(data.sessionToken);
+      setSignupDeepLink(data.telegramDeepLink || '');
+      setSignupBotUsername(data.botUsername || '@ChateChatBot');
+      setSignupOtpDispatched(false);
+      setSignupTelegramUsername(null);
+      setSignupOtpCode('');
+      setSignupStep(2);
+    } catch (err: any) {
+      setError(err.message || 'Telegram OTP တောင်းဆိုမှု မအောင်မြင်ပါ');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifySignupOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!signupOtpCode.trim() || signupOtpCode.trim().length < 6) {
+      setError('Telegram Bot မှ ရရှိသော ၆ လုံး OTP ကုဒ်ကို ရိုက်ထည့်ပါ');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/signup/verify-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionToken: signupSessionToken,
+          code: signupOtpCode.trim(),
+        }),
+      });
+
+      const data = await res.json();
       if (!res.ok || !data.success || !data.token) {
-        throw new Error(data.error || 'အကောင့်ဖွင့်လှစ်မှု မအောင်မြင်ပါ');
+        throw new Error(data.error || 'OTP အတည်ပြုမှု မအောင်မြင်ပါ');
       }
 
       setAuthToken(data.token);
@@ -147,7 +218,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
       localStorage.setItem('chatechat_agent_session', JSON.stringify(user));
       onLoginSuccess(user);
     } catch (err: any) {
-      setError(err.message || 'အကောင့်ဖွင့်လှစ်မှု မအောင်မြင်ပါ');
+      setError(err.message || 'OTP အတည်ပြုမှု မအောင်မြင်ပါ');
     } finally {
       setLoading(false);
     }
@@ -156,7 +227,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const handleRequestForgotOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!forgotIdentifier.trim()) {
-      setForgotError('Email သို့မဟုတ် Phone နံပါတ် ထည့်သွင်းပါ');
+      setForgotError('Email, Username သို့မဟုတ် Phone နံပါတ် ထည့်သွင်းပါ');
       return;
     }
     setForgotLoading(true);
@@ -169,6 +240,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
       });
       const data = await res.json();
       if (res.ok && data.success) {
+        setForgotSessionToken(data.sessionToken || '');
+        setForgotRecipient(data.recipient || 'Telegram');
         setForgotCode('');
         setForgotStep(2);
       } else {
@@ -198,6 +271,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          sessionToken: forgotSessionToken || undefined,
           identifier: forgotIdentifier.trim(),
           code: forgotCode.trim(),
           newPassword: forgotNewPass,
@@ -250,6 +324,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             type="button"
             onClick={() => {
               setMode('LOGIN');
+              setSignupStep(1);
               setError(null);
             }}
             className={`py-2 rounded-lg transition-all flex items-center justify-center gap-1.5 ${
@@ -266,6 +341,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             type="button"
             onClick={() => {
               setMode('SIGNUP');
+              setSignupStep(1);
               setError(null);
             }}
             className={`py-2 rounded-lg transition-all flex items-center justify-center gap-1.5 ${
@@ -362,8 +438,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
           </form>
         )}
 
-        {mode === 'SIGNUP' && (
-          <form onSubmit={handleDirectSignup} className="space-y-3.5 text-xs">
+        {mode === 'SIGNUP' && signupStep === 1 && (
+          <form onSubmit={handleRequestSignupOtp} className="space-y-3.5 text-xs">
             <div>
               <label className="block font-medium text-slate-300 mb-1">အမည်</label>
               <input
@@ -432,15 +508,106 @@ export const LoginView: React.FC<LoginViewProps> = ({
               {loading ? (
                 <>
                   <RotateCw size={14} className="animate-spin" />
-                  <span>ဖွင့်လှစ်နေပါသည်...</span>
+                  <span>Telegram OTP ပြင်ဆင်နေပါသည်...</span>
                 </>
               ) : (
                 <>
-                  <UserPlus size={14} />
-                  <span>အကောင့်အသစ် ဖွင့်မည်</span>
+                  <Send size={14} />
+                  <span>Telegram OTP ဖြင့် အကောင့်ဖွင့်မည်</span>
                 </>
               )}
             </button>
+          </form>
+        )}
+
+        {mode === 'SIGNUP' && signupStep === 2 && (
+          <form onSubmit={handleVerifySignupOtp} className="space-y-4 text-xs">
+            <div className="p-3.5 rounded-2xl bg-sky-950/60 border border-sky-500/40 space-y-2.5">
+              <p className="text-sky-100 font-semibold leading-relaxed">
+                ၁။ အောက်ပါ ခလုတ်ကို နှိပ်၍ Telegram Bot ({signupBotUsername}) တွင် <strong className="text-cyan-300">Start</strong> နှိပ်ပြီး ၆ လုံး OTP ကုဒ် ရယူပါ။
+              </p>
+
+              <a
+                href={signupDeepLink}
+                target="_blank"
+                rel="noreferrer"
+                className="w-full py-2.5 px-3 bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 text-white font-bold rounded-xl shadow-lg shadow-sky-500/25 transition flex items-center justify-center gap-2"
+              >
+                <Send size={14} />
+                <span>Telegram Bot ဖွင့်ပြီး OTP ယူမည်</span>
+                <ExternalLink size={13} />
+              </a>
+
+              {signupOtpDispatched ? (
+                <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-emerald-950/70 border border-emerald-500/40 text-emerald-300 text-[11px] font-medium">
+                  <CheckCircle size={14} className="text-emerald-400 shrink-0" />
+                  <span>
+                    Telegram {signupTelegramUsername ? `(${signupTelegramUsername})` : ''} ထံ ၆ လုံး OTP ပေးပို့ပြီးပါပြီ!
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-amber-950/60 border border-amber-500/30 text-amber-200 text-[11px]">
+                  <RotateCw size={12} className="animate-spin text-amber-400 shrink-0" />
+                  <span>Telegram တွင် Start နှိပ်သည်ကို စောင့်ဆိုင်းနေပါသည်...</span>
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label className="block font-medium text-slate-300 mb-1.5">
+                ၂။ Telegram မှ ရရှိသော ၆ လုံး OTP ကုဒ်
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={6}
+                inputMode="numeric"
+                value={signupOtpCode}
+                onChange={(e) => setSignupOtpCode(e.target.value.replace(/[^0-9]/g, ''))}
+                placeholder="••••••"
+                className="w-full bg-slate-800/80 border border-slate-700 rounded-xl px-3 py-2.5 text-center text-lg font-mono font-bold tracking-widest text-cyan-300 focus:outline-none focus:border-cyan-400"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading || signupOtpCode.trim().length < 6}
+              className="w-full py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs rounded-xl shadow-lg shadow-emerald-500/20 transition flex items-center justify-center gap-1.5 disabled:opacity-50"
+            >
+              {loading ? (
+                <>
+                  <RotateCw size={14} className="animate-spin" />
+                  <span>အတည်ပြုနေပါသည်...</span>
+                </>
+              ) : (
+                <>
+                  <ShieldCheck size={15} />
+                  <span>OTP အတည်ပြုပြီး အကောင့်ဖွင့်မည်</span>
+                </>
+              )}
+            </button>
+
+            <div className="flex items-center justify-between pt-1 text-[11px]">
+              <button
+                type="button"
+                onClick={() => {
+                  setSignupStep(1);
+                  setError(null);
+                }}
+                className="text-slate-400 hover:text-white flex items-center gap-1 transition"
+              >
+                <ArrowLeft size={12} />
+                <span>နောက်သို့</span>
+              </button>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={(e) => handleRequestSignupOtp(e as any)}
+                className="text-cyan-400 hover:text-cyan-300 font-medium transition disabled:opacity-50"
+              >
+                OTP Link အသစ် ပြန်တောင်းမည်
+              </button>
+            </div>
           </form>
         )}
 
@@ -508,6 +675,15 @@ export const LoginView: React.FC<LoginViewProps> = ({
               </form>
             ) : (
               <form onSubmit={handleVerifyForgotReset} className="space-y-3.5">
+                {forgotRecipient && (
+                  <div className="p-2.5 rounded-xl bg-sky-950/60 border border-sky-500/40 text-sky-200 text-[11px] flex items-center gap-2">
+                    <Send size={13} className="text-sky-400 shrink-0" />
+                    <span>
+                      Telegram (<strong>{forgotRecipient}</strong>) ထံ ၆ လုံး OTP ကုဒ် ပေးပို့ထားပါသည်။
+                    </span>
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-slate-300 font-medium mb-1">၆ လုံးပါ OTP ကုဒ်</label>
                   <input

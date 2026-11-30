@@ -18,6 +18,7 @@ export interface StoredUser {
   maxConcurrentChats?: number;
   channels?: string[];
   telegramUsername?: string;
+  telegramChatId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -285,6 +286,7 @@ class UserStoreService {
     organizationId?: string;
     role?: 'SUPER_ADMIN' | 'ADMIN' | 'AGENT' | 'OWNER' | 'SHOP_OWNER' | 'SHOP_ASSISTANT' | 'HELPER' | 'USER' | string;
     telegramUsername?: string;
+    telegramChatId?: string;
     allowOverwrite?: boolean;
   }): StoredUser {
     const cleanEmail = payload.email.trim().toLowerCase();
@@ -319,6 +321,7 @@ class UserStoreService {
       maxConcurrentChats: 10,
       channels: ['TELEGRAM', 'MESSENGER'],
       telegramUsername: payload.telegramUsername || undefined,
+      telegramChatId: payload.telegramChatId || undefined,
       createdAt: nowIso,
       updatedAt: nowIso,
     };

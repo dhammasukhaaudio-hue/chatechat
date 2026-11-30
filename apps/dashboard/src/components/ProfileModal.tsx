@@ -27,6 +27,7 @@ interface ProfileModalProps {
     role?: string;
     status?: string;
     telegramUsername?: string;
+    telegramLinked?: boolean;
     organizationName?: string;
     teamCode?: string;
   } | null;
@@ -66,12 +67,24 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [pwdError, setPwdError] = useState<string | null>(null);
   const [pwdSuccess, setPwdSuccess] = useState<string | null>(null);
 
+  // Telegram 1-Click Linking State (for OTP Forgot Password)
+  const [tgLinkToken, setTgLinkToken] = useState('');
+  const [tgLinkUrl, setTgLinkUrl] = useState('');
+  const [tgBotUsername, setTgBotUsername] = useState('');
+  const [tgLinkLoading, setTgLinkLoading] = useState(false);
+  const [tgLinkError, setTgLinkError] = useState<string | null>(null);
+  const [tgLinkedLocal, setTgLinkedLocal] = useState(Boolean(currentUser?.telegramLinked));
+
   useEffect(() => {
     setActiveTab(initialTab);
     setName(currentUser?.name || '');
     setPhone(currentUser?.phone || '');
     setStatus((currentUser?.status as any) || 'ONLINE');
     setTelegramUsername(currentUser?.telegramUsername || '');
+    setTgLinkedLocal(Boolean(currentUser?.telegramLinked));
+    setTgLinkToken('');
+    setTgLinkUrl('');
+    setTgLinkError(null);
     setPwdError(null);
     setPwdSuccess(null);
     setCurrentPassword('');
@@ -79,7 +92,54 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     setConfirmPassword('');
   }, [initialTab, isOpen, currentUser]);
 
+  // Poll Telegram link status while user opens bot link
+  useEffect(() => {
+    if (!isOpen || !tgLinkToken || tgLinkedLocal) return;
+    const timer = setInterval(() => {
+      fetch(`${getApiBaseUrl()}/api/v1/auth/otp-status?token=${encodeURIComponent(tgLinkToken)}`)
+        .then((r) => r.json())
+        .then(async (d) => {
+          if (d?.success && d.linked) {
+            setTgLinkedLocal(true);
+            setTgLinkUrl('');
+            setTgLinkToken('');
+            try {
+              const meRes = await authFetch(`${getApiBaseUrl()}/api/v1/auth/me`);
+              const meJson = await meRes.json();
+              if (meRes.ok && meJson?.success && meJson.user) {
+                localStorage.setItem('chatechat_agent_session', JSON.stringify(meJson.user));
+                onUpdateUser?.(meJson.user);
+              }
+            } catch {}
+          }
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [isOpen, tgLinkToken, tgLinkedLocal]);
+
   if (!isOpen) return null;
+
+  const handleStartTelegramLink = async () => {
+    setTgLinkLoading(true);
+    setTgLinkError(null);
+    try {
+      const res = await authFetch(`${getApiBaseUrl()}/api/v1/auth/telegram/link-request`, {
+        method: 'POST',
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Telegram ချိတ်ဆက်ရန် Link ဖန်တီး၍ မရပါ');
+      }
+      setTgLinkToken(json.sessionToken || '');
+      setTgLinkUrl(json.telegramDeepLink || '');
+      setTgBotUsername(json.botUsername || '');
+    } catch (err: any) {
+      setTgLinkError(err?.message || 'Telegram Bot ချိတ်ဆက်မရပါ');
+    } finally {
+      setTgLinkLoading(false);
+    }
+  };
 
   const handleSaveInfo = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -302,11 +362,24 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 </div>
               </div>
 
-              {/* Telegram Username */}
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                  {isMy ? 'Telegram Account Username (OTP / 2FA ရယူရန်)' : 'Telegram Username (for OTP / 2FA)'}
-                </label>
+              {/* Telegram Username & 1-Click Bot Linking */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <label className="block text-[11px] font-semibold text-slate-300">
+                    {isMy ? 'Telegram Account (OTP / Password Reset)' : 'Telegram Account (OTP / Password Reset)'}
+                  </label>
+                  {tgLinkedLocal ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] font-bold">
+                      <CheckCircle size={11} />
+                      <span>{isMy ? 'OTP Bot ချိတ်ဆက်ပြီး' : 'Linked'}</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-bold">
+                      <span>{isMy ? 'မချိတ်ရသေးပါ' : 'Not Linked'}</span>
+                    </span>
+                  )}
+                </div>
+
                 <div className="relative">
                   <Send size={15} className="absolute left-3 top-3 text-cyan-400" />
                   <input
@@ -317,11 +390,57 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     className="w-full pl-9 pr-3 py-2 bg-slate-800/80 border border-slate-700 rounded-xl text-white focus:outline-none focus:border-blue-500"
                   />
                 </div>
-                <p className="text-[10px] text-slate-400 mt-1">
-                  {isMy
-                    ? 'စကားဝှက်မေ့ပါက Telegram Bot မှတစ်ဆင့် လျှို့ဝှက်နံပါတ် OTP ဖြင့် ပြန်လည်ရယူနိုင်ပါသည်'
-                    : 'Used to receive secure OTP reset codes directly via Telegram bot'}
-                </p>
+
+                <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/70 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10.5px] text-slate-300 leading-snug">
+                      {isMy
+                        ? 'စကားဝှက်မေ့ပါက Telegram ထံ ၆ လုံး OTP တိုက်ရိုက်ပို့နိုင်ရန် ချိတ်ဆက်ထားပါ'
+                        : 'Link your Telegram account to receive Password Reset OTP codes directly'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={tgLinkLoading}
+                      onClick={handleStartTelegramLink}
+                      className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-[11px] shrink-0 transition disabled:opacity-50"
+                    >
+                      {tgLinkLoading
+                        ? '...'
+                        : tgLinkedLocal
+                        ? isMy
+                          ? 'ပြန်ချိတ်မည်'
+                          : 'Relink'
+                        : isMy
+                        ? 'Telegram ချိတ်မည်'
+                        : 'Link Telegram'}
+                    </button>
+                  </div>
+
+                  {tgLinkError && (
+                    <p className="text-[10.5px] text-rose-400 font-medium">{tgLinkError}</p>
+                  )}
+
+                  {tgLinkUrl && !tgLinkedLocal && (
+                    <div className="pt-1.5 border-t border-slate-700/60 space-y-1.5">
+                      <a
+                        href={tgLinkUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="w-full py-2 px-3 rounded-lg bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 shadow transition"
+                      >
+                        <Send size={13} />
+                        <span>
+                          {isMy
+                            ? `Telegram Bot (${tgBotUsername}) ဖွင့်ပြီး Start နှိပ်ပါ`
+                            : `Open ${tgBotUsername} and press Start`}
+                        </span>
+                      </a>
+                      <p className="text-[10px] text-amber-300 animate-pulse text-center">
+                        {isMy ? '⏳ Telegram တွင် Start နှိပ်သည်ကို စောင့်ဆိုင်းနေပါသည်...' : '⏳ Waiting for Start in Telegram...'}
+                      </p>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Role & Org */}
