@@ -4,7 +4,7 @@ import { WebhookService } from './webhook.service';
 import { prisma } from '@chatechat/database';
 import { telegramPollingService } from './telegram-polling.service';
 import { AuthTokenPayload, isSystemAdmin, requireAuth, resolveAuthorizedOrgId } from '../auth/jwt.service';
-import { chatRepository } from '../chat/chat-repository.service';
+import { chatRepository, extractTelegramChatId } from '../chat/chat-repository.service';
 import { inferMessageTypeFromMime, MediaService } from '../media/media.service';
 import { encryptSecret } from '../common/crypto.service';
 
@@ -81,12 +81,25 @@ webhookRouter.post('/connect/telegram', requireAuth, async (req: Request, res: R
     return res.status(403).json({ success: false, error: 'Forbidden organization access' });
   }
 
-  const botToken = req.body?.botToken || req.body?.token;
-  if (!botToken || typeof botToken !== 'string') {
+  await telegramPollingService.waitUntilReady();
+  const providedToken = typeof req.body?.botToken === 'string'
+    ? req.body.botToken
+    : typeof req.body?.token === 'string'
+    ? req.body.token
+    : '';
+  const botToken = providedToken.trim() || telegramPollingService.getSavedToken(organizationId) || '';
+  if (!botToken) {
     return res.status(400).json({ success: false, error: 'Telegram Bot Token ထည့်သွင်းရန် လိုအပ်ပါသည်' });
   }
 
   const cleanToken = botToken.trim().replace(/^["']|["']$/g, '').trim();
+  const rawMode = String(mode || '').toUpperCase().trim();
+  const normalizedMode: 'POLLING' | 'WEBHOOK_RELAY' | undefined =
+    rawMode === 'WEBHOOK_RELAY'
+      ? 'WEBHOOK_RELAY'
+      : rawMode === 'POLLING' || rawMode === 'STANDALONE'
+      ? 'POLLING'
+      : undefined;
 
   try {
     const pollResult = await telegramPollingService.start(
@@ -96,7 +109,7 @@ webhookRouter.post('/connect/telegram', requireAuth, async (req: Request, res: R
       {
         forwardWebhookUrl,
         disableAutoReply,
-        mode,
+        mode: normalizedMode,
       }
     );
 
@@ -174,17 +187,18 @@ webhookRouter.post(['/telegram/disconnect', '/telegram/pause', '/telegram/stop']
 
 webhookRouter.post('/telegram/send-message', requireAuth, async (req: Request, res: Response) => {
   const authUser = (req as any).authUser as AuthTokenPayload;
-  const { chatId, text, agentName, clientMessageId, organizationId: reqOrg } = req.body || {};
+  const { chatId, convId, text, agentName, clientMessageId, organizationId: reqOrg } = req.body || {};
   const authorizedOrg = resolveAuthorizedOrgId(authUser, reqOrg);
   if (!authorizedOrg) {
     return res.status(403).json({ success: false, error: 'Forbidden organization access' });
   }
-  if (!chatId || !text) {
+  const target = convId || chatId;
+  if (!target || !text) {
     return res.status(400).json({ success: false, error: 'chatId and text are required' });
   }
 
   const result = await telegramPollingService.sendMessage(
-    chatId.toString(),
+    target.toString(),
     text,
     agentName || authUser.name,
     undefined,
@@ -196,12 +210,13 @@ webhookRouter.post('/telegram/send-message', requireAuth, async (req: Request, r
 
 webhookRouter.post('/telegram/send-media', requireAuth, async (req: Request, res: Response) => {
   const authUser = (req as any).authUser as AuthTokenPayload;
-  const { chatId, mediaId, caption, agentName, clientMessageId, organizationId: reqOrg } = req.body || {};
+  const { chatId, convId, mediaId, caption, agentName, clientMessageId, organizationId: reqOrg } = req.body || {};
   const authorizedOrg = resolveAuthorizedOrgId(authUser, reqOrg);
   if (!authorizedOrg) {
     return res.status(403).json({ success: false, error: 'Forbidden organization access' });
   }
-  if (!chatId || !mediaId) {
+  const target = convId || chatId;
+  if (!target || !mediaId) {
     return res.status(400).json({ success: false, error: 'chatId and mediaId are required' });
   }
 
@@ -219,7 +234,7 @@ webhookRouter.post('/telegram/send-media', requireAuth, async (req: Request, res
     }
 
     const result = await telegramPollingService.sendMediaMessage(
-      chatId.toString(),
+      target.toString(),
       {
         mediaId: asset.id,
         messageType: inferMessageTypeFromMime(asset.mimeType),
@@ -241,12 +256,13 @@ webhookRouter.post('/telegram/send-media', requireAuth, async (req: Request, res
 webhookRouter.post('/telegram/takeover', requireAuth, async (req: Request, res: Response) => {
   const authUser = (req as any).authUser as AuthTokenPayload;
   try {
-    const { chatId, agentName, organizationId: reqOrg } = req.body || {};
+    const { chatId, convId, agentName, organizationId: reqOrg } = req.body || {};
     const authorizedOrg = resolveAuthorizedOrgId(authUser, reqOrg);
     if (!authorizedOrg) return res.status(403).json({ success: false, error: 'Forbidden organization access' });
-    if (!chatId) return res.status(400).json({ error: 'chatId is required' });
+    const target = convId || chatId;
+    if (!target) return res.status(400).json({ error: 'chatId is required' });
     await telegramPollingService.setHandoverStatus(
-      chatId.toString(),
+      target.toString(),
       'TRANSFERRED_TO_AGENT',
       agentName || authUser.name,
       false,
@@ -269,7 +285,7 @@ webhookRouter.post('/telegram/resolve', requireAuth, async (req: Request, res: R
     if (!target) return res.status(400).json({ error: 'chatId or convId is required' });
 
     if (isAutoHandback === true || markResolved === false) {
-      const cleanChatId = (chatId || convId.toString().replace(/^conv_tg_/, '')).toString();
+      const cleanChatId = extractTelegramChatId((chatId || convId).toString());
       await telegramPollingService.setHandoverStatus(cleanChatId, 'BOT_HANDLING', undefined, true, authorizedOrg);
       return res.status(200).json({ success: true, handoverStatus: 'BOT_HANDLING' });
     }
@@ -414,20 +430,33 @@ webhookRouter.post('/simulate-inbound', requireAuth, async (req: Request, res: R
  * External bot ingestion endpoints (for bots running their own relay/gateway)
  */
 webhookRouter.post('/telegram/bot-reply', async (req: Request, res: Response) => {
-  const { chatId, text, botName = 'AI Bot', organizationId } = req.body || {};
+  const { chatId, text, botName = 'AI Bot', organizationId, botId, botToken } = req.body || {};
   if (!chatId || !text) {
     return res.status(400).json({ success: false, error: 'chatId and text are required' });
   }
-  const result = await telegramPollingService.recordBotReply(chatId.toString(), text, botName, organizationId);
+  const result = await telegramPollingService.recordBotReply(chatId.toString(), text, botName, organizationId, {
+    botId,
+    botToken,
+  });
   return res.json(result);
 });
 
 webhookRouter.post('/inbound/telegram', async (req: Request, res: Response) => {
   try {
-    const { organizationId, update } = req.body || {};
+    const { organizationId, update, botId, botToken } = req.body || {};
     const payload = update || req.body;
-    await telegramPollingService.processTelegramUpdate(payload, organizationId);
-    return res.status(200).json({ success: true, message: 'Telegram update ingested into ChateChat successfully' });
+    const chatId =
+      payload?.message?.chat?.id?.toString() ||
+      payload?.edited_message?.chat?.id?.toString() ||
+      payload?.callback_query?.message?.chat?.id?.toString() ||
+      '';
+    const resolved = await telegramPollingService.resolveOrgForExternalCallback(chatId, {
+      organizationId,
+      botId,
+      botToken,
+    });
+    await telegramPollingService.processTelegramUpdate(payload, resolved.orgId, resolved.botCfg || undefined);
+    return res.status(200).json({ success: true, organizationId: resolved.orgId, message: 'Telegram update ingested into ChateChat successfully' });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -439,12 +468,24 @@ webhookRouter.post(['/telegram-proxy/bot:token/sendMessage', '/telegram/proxy/se
     const text = req.body?.text;
     const reply_markup = req.body?.reply_markup;
     const botName = req.body?.bot_name || req.body?.botName || 'AI Bot';
+    const token = (req.params?.token || req.body?.botToken || req.body?.token || '').toString().trim();
 
     if (!chat_id || !text) {
       return res.status(400).json({ ok: false, error: 'chat_id and text are required' });
     }
 
-    const result = await telegramPollingService.sendMessage(chat_id.toString(), text, botName, reply_markup);
+    await telegramPollingService.waitUntilReady();
+    const matchedCfg = token ? telegramPollingService.getBotConfigByToken(token) : null;
+    const resolvedOrg = req.body?.organizationId || matchedCfg?.organizationId;
+
+    const result = await telegramPollingService.sendMessage(
+      chat_id.toString(),
+      text,
+      botName,
+      reply_markup,
+      undefined,
+      resolvedOrg
+    );
     return res.status(result.success ? 200 : 500).json({ ok: result.success, result });
   } catch (err: any) {
     return res.status(500).json({ ok: false, error: err.message });
@@ -491,9 +532,12 @@ webhookRouter.get('/channels/status', requireAuth, async (req: Request, res: Res
         accountName: tgStatus.botUsername || byType.TELEGRAM?.accountName || 'Telegram Bot',
         identifier: tgStatus.botId || byType.TELEGRAM?.identifier || '-',
         isActive: true,
+        isRunning: tgStatus.isRunning,
         syncStatus: 'HEALTHY',
         mode: tgStatus.mode,
+        webhookUrl: tgStatus.webhookUrl,
         forwardWebhookUrl: tgStatus.forwardWebhookUrl,
+        disableAutoReply: tgStatus.disableAutoReply,
       };
     }
 
@@ -640,9 +684,12 @@ webhookRouter.post('/disconnect/channel', requireAuth, async (req: Request, res:
 webhookRouter.post('/telegram/:channelId', async (req: Request, res: Response) => {
   const { channelId } = req.params;
 
-  // Verify Telegram secret_token header when configured on ChannelConnection
+  await telegramPollingService.waitUntilReady();
+  let botCfg = telegramPollingService.getBotConfigByBotId(channelId);
+  let dbChannel: { webhookSecret: string | null; organizationId: string } | null = null;
+
   try {
-    const channel = await prisma.channelConnection
+    dbChannel = await prisma.channelConnection
       .findFirst({
         where: {
           channelType: 'TELEGRAM',
@@ -652,10 +699,30 @@ webhookRouter.post('/telegram/:channelId', async (req: Request, res: Response) =
       })
       .catch(() => null);
 
-    if (channel?.webhookSecret) {
+    if (!dbChannel && !botCfg) {
+      const tgChannels = await prisma.channelConnection
+        .findMany({
+          where: { channelType: 'TELEGRAM', isActive: true },
+          select: { webhookSecret: true, organizationId: true, metadata: true, credentials: true },
+        })
+        .catch(() => []);
+      const matched = (tgChannels as any[]).find(
+        (c) => c?.metadata?.botId === channelId || c?.credentials?.botId === channelId
+      );
+      if (matched) {
+        dbChannel = { webhookSecret: matched.webhookSecret || null, organizationId: matched.organizationId };
+      }
+    }
+
+    if (!botCfg && dbChannel?.organizationId) {
+      botCfg = telegramPollingService.getBotConfigForOrg(dbChannel.organizationId);
+    }
+
+    const expectedSecret = botCfg?.webhookSecret || dbChannel?.webhookSecret || null;
+    if (expectedSecret) {
       const provided = (req.headers['x-telegram-bot-api-secret-token'] || '').toString();
       const a = Buffer.from(provided, 'utf8');
-      const b = Buffer.from(channel.webhookSecret, 'utf8');
+      const b = Buffer.from(expectedSecret, 'utf8');
       if (!provided || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
         return res.status(403).json({ ok: false, error: 'Invalid Telegram webhook secret token' });
       }
@@ -665,17 +732,8 @@ webhookRouter.post('/telegram/:channelId', async (req: Request, res: Response) =
   res.status(200).json({ ok: true });
 
   try {
-    await telegramPollingService.processTelegramUpdate(req.body);
-
-    const rawBody = (req as any).rawBody || JSON.stringify(req.body);
-    await WebhookService.processInboundWebhook(
-      'TELEGRAM',
-      channelId,
-      req.headers,
-      rawBody,
-      req.body,
-      undefined
-    ).catch(() => {});
+    const resolvedOrgId = botCfg?.organizationId || dbChannel?.organizationId;
+    await telegramPollingService.processTelegramUpdate(req.body, resolvedOrgId, botCfg || undefined);
   } catch (error: any) {
     console.error(`❌ Error processing Telegram webhook for ${channelId}:`, error.message);
   }

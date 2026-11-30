@@ -941,15 +941,24 @@ export default function InboxPage() {
         }
       }
 
+      let lastResumeSyncAt = 0;
+      const syncOnResume = () => {
+        const now = Date.now();
+        if (now - lastResumeSyncAt < 2000) return;
+        lastResumeSyncAt = now;
+        fetchConversations();
+        if (activeConvIdRef.current) {
+          fetchMessagesForConversation(activeConvIdRef.current);
+        }
+      };
+
       const handleVisibility = () => {
         if (document.visibilityState === 'visible') {
-          fetchConversations();
-          if (activeConvIdRef.current) {
-            fetchMessagesForConversation(activeConvIdRef.current);
-          }
+          syncOnResume();
         }
       };
       document.addEventListener('visibilitychange', handleVisibility);
+      window.addEventListener('focus', syncOnResume);
 
       // Gentle 45s safety resync fallback (no 2.5s aggressive polling!)
       const safetySyncInterval = setInterval(() => {
@@ -958,12 +967,19 @@ export default function InboxPage() {
 
       return () => {
         document.removeEventListener('visibilitychange', handleVisibility);
+        window.removeEventListener('focus', syncOnResume);
         clearInterval(safetySyncInterval);
       };
     } catch (e) {
       console.error('Failed to initialize workspace conversations:', e);
     }
   }, [currentUser, isAuthenticated, authToken, orgId]);
+
+  const extractTgChatId = (conv?: Conversation | null, fallbackId?: string | null) => {
+    const raw = conv?.externalThreadId || fallbackId || '';
+    const stripped = raw.replace(/^conv_tg_/, '').replace(/^tg_/, '');
+    return stripped.includes('__') ? stripped.split('__').pop() || stripped : stripped;
+  };
 
   // 3-Minute Agent Inactivity Auto-Handback to Bot
   useEffect(() => {
@@ -1006,12 +1022,12 @@ export default function InboxPage() {
 
               // Notify backend if Telegram
               if (c.channelType === 'TELEGRAM') {
-                const tgChatId = c.externalThreadId?.replace(/^tg_/, '');
+                const tgChatId = extractTgChatId(c, c.id);
                 if (tgChatId) {
                   authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/resolve`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ chatId: tgChatId, isAutoHandback: true, markResolved: false }),
+                    body: JSON.stringify({ chatId: tgChatId, convId: c.id, organizationId: orgId, isAutoHandback: true, markResolved: false }),
                   }).catch(() => {});
                 }
               }
@@ -1436,12 +1452,19 @@ export default function InboxPage() {
     });
 
     if (!isInternal) {
-      if (activeConversationId.startsWith('conv_tg_')) {
-        const chatId = activeConversationId.replace('conv_tg_', '');
+      if (activeConversation?.channelType === 'TELEGRAM' || activeConversationId.startsWith('conv_tg_')) {
+        const chatId = extractTgChatId(activeConversation, activeConversationId);
         authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/send-message`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ chatId, text: content, agentName: senderName, clientMessageId }),
+          body: JSON.stringify({
+            chatId,
+            convId: activeConversationId,
+            organizationId: orgId,
+            text: content,
+            agentName: senderName,
+            clientMessageId,
+          }),
         })
           .then((r) => r.json())
           .then((resData) => {
@@ -1562,13 +1585,15 @@ export default function InboxPage() {
       return next;
     });
 
-    if (convIdToSend.startsWith('conv_tg_')) {
-      const chatId = convIdToSend.replace('conv_tg_', '');
+    const targetConvForMedia = conversations.find((c) => c.id === convIdToSend);
+    if (targetConvForMedia?.channelType === 'TELEGRAM' || convIdToSend.startsWith('conv_tg_')) {
+      const chatId = extractTgChatId(targetConvForMedia, convIdToSend);
       const sendRes = await authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/send-media`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           chatId,
+          convId: convIdToSend,
           mediaId: media.id,
           caption,
           agentName: senderName,
@@ -1614,13 +1639,13 @@ export default function InboxPage() {
     const agentId = currentUser?.id || 'agent_1';
 
     const currentConv = conversations.find((c) => c.id === activeConversationId);
-    if (currentConv?.channelType === 'TELEGRAM') {
-      const tgChatId = currentConv.externalThreadId?.replace(/^tg_/, '');
+    if (currentConv?.channelType === 'TELEGRAM' || activeConversationId.startsWith('conv_tg_')) {
+      const tgChatId = extractTgChatId(currentConv, activeConversationId);
       if (tgChatId) {
         authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/takeover`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ chatId: tgChatId, agentName }),
+          body: JSON.stringify({ chatId: tgChatId, convId: activeConversationId, organizationId: orgId, agentName }),
         }).catch(() => {});
       }
     }
@@ -1675,11 +1700,11 @@ export default function InboxPage() {
     }
 
     if (targetConv?.channelType === 'TELEGRAM' || targetId.startsWith('conv_tg_')) {
-      const tgChatId = (targetConv?.externalThreadId || targetId).replace(/^conv_tg_/, '').replace(/^tg_/, '');
+      const tgChatId = extractTgChatId(targetConv, targetId);
       authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chatId: tgChatId, convId: targetId, markResolved: true }),
+        body: JSON.stringify({ chatId: tgChatId, convId: targetId, organizationId: orgId, markResolved: true }),
       }).catch(() => {});
     } else {
       authFetch(`${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(targetId)}/resolve`, {
@@ -1710,11 +1735,11 @@ export default function InboxPage() {
     });
 
     if (targetConv?.channelType === 'TELEGRAM' || targetId.startsWith('conv_tg_')) {
-      const tgChatId = (targetConv?.externalThreadId || targetId).replace(/^conv_tg_/, '').replace(/^tg_/, '');
+      const tgChatId = extractTgChatId(targetConv, targetId);
       authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/reopen`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chatId: tgChatId, convId: targetId }),
+        body: JSON.stringify({ chatId: tgChatId, convId: targetId, organizationId: orgId }),
       }).catch(() => {});
     } else {
       authFetch(`${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(targetId)}/reopen`, {
@@ -1750,7 +1775,7 @@ export default function InboxPage() {
     }
 
     if (targetConv?.channelType === 'TELEGRAM' || targetId.startsWith('conv_tg_')) {
-      const tgChatId = (targetConv?.externalThreadId || targetId).replace(/^conv_tg_/, '').replace(/^tg_/, '');
+      const tgChatId = extractTgChatId(targetConv, targetId);
       authFetch(`${getApiBaseUrl()}/api/v1/webhooks/telegram/delete-chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

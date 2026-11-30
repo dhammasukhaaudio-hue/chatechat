@@ -6,7 +6,11 @@ import { Server as SocketIOServer } from 'socket.io';
 import { prisma } from '@chatechat/database';
 import { PersistentStore } from '../common/persistent-store.service';
 import { decryptSecret, encryptSecret } from '../common/crypto.service';
-import { chatRepository } from '../chat/chat-repository.service';
+import {
+  buildScopedTelegramCustId,
+  chatRepository,
+  extractTelegramChatId,
+} from '../chat/chat-repository.service';
 import { MediaService } from '../media/media.service';
 import { PushService } from '../push/push.service';
 import { GeminiService } from '../ai/gemini.service';
@@ -206,7 +210,7 @@ class TelegramPollingService {
         try {
           const activeConvs = await prisma.conversation.findMany({
             where: { channelType: 'TELEGRAM', handoverStatus: 'TRANSFERRED_TO_AGENT' },
-            select: { id: true, externalThreadId: true },
+            select: { id: true, externalThreadId: true, organizationId: true },
           });
           if (Array.isArray(activeConvs)) {
             for (const conv of activeConvs) {
@@ -218,9 +222,9 @@ class TelegramPollingService {
                 })
                 .catch(() => null);
               if (lastAgentMsg?.createdAt && now - new Date(lastAgentMsg.createdAt).getTime() >= timeoutMs) {
-                const chatId = conv.externalThreadId || conv.id.replace('conv_tg_', '');
+                const chatId = extractTelegramChatId(conv.externalThreadId || conv.id);
                 console.log(`⏰ [AUTO-HANDBACK BACKGROUND] Conversation ${conv.id} idle for > ${timeoutMs / 60000} mins. Returning to BOT_HANDLING.`);
-                await this.setHandoverStatus(chatId, 'BOT_HANDLING', undefined, true);
+                await this.setHandoverStatus(chatId, 'BOT_HANDLING', undefined, true, conv.organizationId);
               }
             }
             return;
@@ -235,9 +239,9 @@ class TelegramPollingService {
           if (conv && conv.handoverStatus === 'TRANSFERRED_TO_AGENT') {
             const lastTime = conv.lastAgentMessageAt ? new Date(conv.lastAgentMessageAt).getTime() : 0;
             if (lastTime > 0 && (now - lastTime) >= timeoutMs) {
-              const chatId = conv.externalThreadId || convId.replace('conv_tg_', '');
+              const chatId = extractTelegramChatId(conv.externalThreadId || convId);
               console.log(`⏰ [AUTO-HANDBACK BACKGROUND] Conversation ${convId} (Chat ${chatId}) idle for > ${timeoutMs / 60000} mins. Returning to BOT_HANDLING.`);
-              await this.setHandoverStatus(chatId, 'BOT_HANDLING', undefined, true);
+              await this.setHandoverStatus(chatId, 'BOT_HANDLING', undefined, true, conv.organizationId);
             }
           }
         }
@@ -347,13 +351,127 @@ class TelegramPollingService {
     }
   }
 
+  public async waitUntilReady(): Promise<void> {
+    await this.dbReadyPromise;
+  }
+
   public getBotConfigForOrg(organizationId?: string): TelegramBotConfig | null {
     if (organizationId) {
       const orgKey = organizationId.toLowerCase().trim();
       if (this.configs[orgKey]) return this.configs[orgKey];
       if (this.config?.organizationId?.toLowerCase().trim() === orgKey) return this.config;
+      return null;
     }
     return this.config || Object.values(this.configs)[0] || null;
+  }
+
+  public getBotConfigByBotId(botIdOrUsername: string): TelegramBotConfig | null {
+    const clean = String(botIdOrUsername || '').replace(/^chan_tg_/, '').replace(/^@/, '').trim();
+    if (!clean) return null;
+    const lower = clean.toLowerCase();
+    for (const cfg of Object.values(this.configs)) {
+      if (!cfg) continue;
+      if (cfg.botId === clean || cfg.username?.toLowerCase() === lower) {
+        return cfg;
+      }
+    }
+    if (this.config && (this.config.botId === clean || this.config.username?.toLowerCase() === lower)) {
+      return this.config;
+    }
+    return null;
+  }
+
+  public getBotConfigByToken(rawToken: string): TelegramBotConfig | null {
+    const clean = String(rawToken || '').trim().replace(/^bot/i, '');
+    if (!clean) return null;
+    const prefixBotId = clean.split(':')[0];
+    for (const cfg of Object.values(this.configs)) {
+      if (!cfg) continue;
+      if (cfg.token === clean || (prefixBotId && cfg.botId === prefixBotId)) {
+        return cfg;
+      }
+    }
+    if (this.config && (this.config.token === clean || (prefixBotId && this.config.botId === prefixBotId))) {
+      return this.config;
+    }
+    return null;
+  }
+
+  public async resolveOrgForExternalCallback(
+    chatId: string,
+    opts?: { organizationId?: string; botId?: string; botToken?: string }
+  ): Promise<{ orgId: string; botCfg: TelegramBotConfig | null }> {
+    await this.dbReadyPromise;
+    const cleanChat = extractTelegramChatId(chatId);
+
+    if (opts?.organizationId) {
+      return {
+        orgId: opts.organizationId.trim(),
+        botCfg: this.getBotConfigForOrg(opts.organizationId),
+      };
+    }
+
+    if (opts?.botToken) {
+      const byToken = this.getBotConfigByToken(opts.botToken);
+      if (byToken) {
+        return { orgId: byToken.organizationId, botCfg: byToken };
+      }
+    }
+
+    if (opts?.botId) {
+      const byId = this.getBotConfigByBotId(opts.botId);
+      if (byId) {
+        return { orgId: byId.organizationId, botCfg: byId };
+      }
+    }
+
+    const activeConfigs = Object.values(this.configs).filter((c) => c && c.token && c.isActive !== false);
+    if (activeConfigs.length > 0 && cleanChat) {
+      const activeOrgIds = activeConfigs.map((c) => c.organizationId);
+      const matchingConv = await prisma.conversation
+        .findFirst({
+          where: {
+            channelType: 'TELEGRAM',
+            externalThreadId: cleanChat,
+            organizationId: { in: activeOrgIds },
+          },
+          orderBy: { lastMessageAt: 'desc' },
+          select: { organizationId: true },
+        })
+        .catch(() => null);
+      if (matchingConv?.organizationId) {
+        return {
+          orgId: matchingConv.organizationId,
+          botCfg: this.getBotConfigForOrg(matchingConv.organizationId),
+        };
+      }
+    }
+
+    if (activeConfigs.length === 1) {
+      return {
+        orgId: activeConfigs[0].organizationId,
+        botCfg: activeConfigs[0],
+      };
+    }
+
+    if (cleanChat) {
+      const latestConv = await prisma.conversation
+        .findFirst({
+          where: { channelType: 'TELEGRAM', externalThreadId: cleanChat },
+          orderBy: { lastMessageAt: 'desc' },
+          select: { organizationId: true },
+        })
+        .catch(() => null);
+      if (latestConv?.organizationId) {
+        return {
+          orgId: latestConv.organizationId,
+          botCfg: this.getBotConfigForOrg(latestConv.organizationId),
+        };
+      }
+    }
+
+    const fallbackOrg = this.config?.organizationId || activeConfigs[0]?.organizationId || 'org_royal';
+    return { orgId: fallbackOrg, botCfg: this.getBotConfigForOrg(fallbackOrg) };
   }
 
   public getStatus(organizationId?: string) {
@@ -402,11 +520,12 @@ class TelegramPollingService {
     options?: {
       forwardWebhookUrl?: string;
       disableAutoReply?: boolean;
-      mode?: 'POLLING' | 'WEBHOOK_RELAY';
+      mode?: 'POLLING' | 'WEBHOOK_RELAY' | 'STANDALONE';
       assignAllAgents?: boolean;
     }
   ): Promise<{ success: boolean; botUsername?: string; botId?: string; error?: string; webhookUrl?: string; mode?: string }> {
     if (io) this.io = io;
+    await this.dbReadyPromise;
     const cleanToken = token.trim().replace(/^["']|["']$/g, '').trim();
     const orgKey = (organizationId || 'org_royal').toLowerCase().trim();
 
@@ -425,7 +544,28 @@ class TelegramPollingService {
       const bot = meData.result;
       console.log(`✅ [TELEGRAM] Bot Verified: @${bot.username} (${bot.first_name}) for ${orgKey}`);
 
-      const effectiveMode = options?.mode || (options?.forwardWebhookUrl ? 'WEBHOOK_RELAY' : 'POLLING');
+      const rawMode = String(options?.mode || '').toUpperCase().trim();
+      const trimmedForwardUrl = options?.forwardWebhookUrl?.trim() || '';
+      const effectiveMode: 'POLLING' | 'WEBHOOK_RELAY' =
+        rawMode === 'WEBHOOK_RELAY' || (rawMode !== 'POLLING' && rawMode !== 'STANDALONE' && !!trimmedForwardUrl)
+          ? 'WEBHOOK_RELAY'
+          : 'POLLING';
+
+      if (effectiveMode === 'WEBHOOK_RELAY' && trimmedForwardUrl) {
+        if (!/^https?:\/\/.+/i.test(trimmedForwardUrl)) {
+          return {
+            success: false,
+            error: 'Forward Webhook URL သည် http:// သို့မဟုတ် https:// ဖြင့် စတင်ရပါမည်',
+          };
+        }
+        if (trimmedForwardUrl.includes('chatechat.onrender.com/api/v1/webhooks/telegram/')) {
+          return {
+            success: false,
+            error: 'ChateChat Webhook URL ကိုပဲ ပြန်ညွှန်း၍ မရပါ (သင့် Python/AI Server URL ကိုသာ ထည့်သွင်းပါ)',
+          };
+        }
+      }
+
       const webhookUrl = `https://chatechat.onrender.com/api/v1/webhooks/telegram/${bot.id}`;
 
       // Stop only any previously running polling loop for THIS organization
@@ -441,8 +581,8 @@ class TelegramPollingService {
         organizationId,
         isActive: true,
         lastOffset: this.configs[orgKey]?.lastOffset || 0,
-        forwardWebhookUrl: effectiveMode === 'POLLING' ? undefined : (options?.forwardWebhookUrl?.trim() || undefined),
-        disableAutoReply: effectiveMode === 'POLLING' ? false : (options?.disableAutoReply ?? false),
+        forwardWebhookUrl: effectiveMode === 'POLLING' ? undefined : (trimmedForwardUrl || undefined),
+        disableAutoReply: effectiveMode === 'POLLING' ? false : (options?.disableAutoReply ?? true),
         mode: effectiveMode,
         webhookUrl,
         webhookSecret,
@@ -455,11 +595,18 @@ class TelegramPollingService {
       this.saveConfig(true, true);
 
       if (effectiveMode === 'WEBHOOK_RELAY') {
-        // Register ChateChat Webhook on Telegram with secret_token
+        // Register ChateChat Webhook on Telegram with secret_token via POST JSON
         console.log(`🌐 [TELEGRAM RELAY] Registering Telegram Webhook to ChateChat: ${webhookUrl}`);
-        const setHookData = await telegramFetch(
-          `https://api.telegram.org/bot${cleanToken}/setWebhook?url=${encodeURIComponent(webhookUrl)}&secret_token=${encodeURIComponent(webhookSecret)}&allowed_updates=["message","edited_message","callback_query"]`
-        );
+        const setHookData = await telegramFetch(`https://api.telegram.org/bot${cleanToken}/setWebhook`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            url: webhookUrl,
+            secret_token: webhookSecret,
+            allowed_updates: ['message', 'edited_message', 'callback_query'],
+            drop_pending_updates: false,
+          },
+        });
         console.log(`📡 [TELEGRAM RELAY] Webhook set result:`, setHookData);
 
         if (!setHookData?.ok) {
@@ -482,14 +629,34 @@ class TelegramPollingService {
 
       if (prisma && typeof prisma.channelConnection?.upsert === 'function') {
         const orgId = organizationId || 'org_royal';
+        const identifier = bot.username || bot.id.toString();
         await chatRepository.ensureOrganization(orgId).catch(() => {});
         const encryptedToken = encryptSecret(cleanToken);
+        const metadataPayload = {
+          mode: effectiveMode,
+          forwardWebhookUrl: newBotConfig.forwardWebhookUrl || null,
+          disableAutoReply: !!newBotConfig.disableAutoReply,
+          webhookUrl,
+          botId: bot.id.toString(),
+        };
+
+        await prisma.channelConnection
+          .updateMany({
+            where: {
+              organizationId: orgId,
+              channelType: 'TELEGRAM',
+              NOT: { identifier },
+            },
+            data: { isActive: false, syncStatus: 'DISCONNECTED' },
+          })
+          .catch(() => {});
+
         prisma.channelConnection.upsert({
           where: {
             organizationId_channelType_identifier: {
               organizationId: orgId,
               channelType: 'TELEGRAM',
-              identifier: bot.username || bot.id.toString(),
+              identifier,
             }
           },
           update: {
@@ -497,16 +664,18 @@ class TelegramPollingService {
             isActive: true,
             credentials: { token: encryptedToken, botId: bot.id.toString(), webhookSecret },
             webhookSecret,
+            metadata: metadataPayload,
             syncStatus: 'HEALTHY',
           },
           create: {
             organizationId: orgId,
             channelType: 'TELEGRAM',
             accountName: bot.first_name || 'Telegram Bot',
-            identifier: bot.username || bot.id.toString(),
+            identifier,
             isActive: true,
             credentials: { token: encryptedToken, botId: bot.id.toString(), webhookSecret },
             webhookSecret,
+            metadata: metadataPayload,
             syncStatus: 'HEALTHY',
           }
         }).catch((e: any) => console.warn('⚠️ [PERSISTENCE] Prisma channel_connection sync warning:', e?.message));
@@ -540,14 +709,18 @@ class TelegramPollingService {
   }
 
   /**
-   * Stop polling
+   * Stop polling or webhook relay
    */
   public stop(organizationId?: string) {
     if (organizationId) {
       const orgKey = organizationId.toLowerCase().trim();
       this.stopLoopForOrg(orgKey);
-      if (this.configs[orgKey]) {
-        this.configs[orgKey].isActive = false;
+      const targetCfg = this.configs[orgKey];
+      if (targetCfg) {
+        targetCfg.isActive = false;
+        if (targetCfg.mode === 'WEBHOOK_RELAY' && targetCfg.token) {
+          telegramFetch(`https://api.telegram.org/bot${targetCfg.token}/deleteWebhook?drop_pending_updates=false`).catch(() => {});
+        }
       }
       if (this.config && (this.config.organizationId || 'org_royal').toLowerCase().trim() === orgKey) {
         this.config.isActive = false;
@@ -555,7 +728,7 @@ class TelegramPollingService {
       if (prisma && typeof prisma.channelConnection?.updateMany === 'function') {
         prisma.channelConnection.updateMany({
           where: { organizationId, channelType: 'TELEGRAM' },
-          data: { isActive: false },
+          data: { isActive: false, syncStatus: 'DISCONNECTED' },
         }).catch(() => {});
       }
       this.isRunning = Array.from(this.pollingLoops.values()).some((l) => l.isRunning);
@@ -578,7 +751,11 @@ class TelegramPollingService {
         }
       }
     }
-    this.saveConfig(true, true);
+    if (this.configsRestoredFromDb) {
+      this.saveConfig(true, true);
+    } else {
+      this.dbReadyPromise.then(() => this.saveConfig(true, false)).catch(() => {});
+    }
     console.log(`🛑 [TELEGRAM] Polling stopped${organizationId ? ` for ${organizationId}` : ''}`);
   }
 
@@ -655,21 +832,29 @@ class TelegramPollingService {
     if (!chat) return;
 
     const chatId = chat.id.toString();
-    const convId = `conv_tg_${chatId}`;
 
-    // Deduplication check: drop duplicate update_id or message_id arriving within 3 minutes
-    if (update.update_id && this.isUpdateProcessed(`upd_${update.update_id}`)) {
-      console.log(`🛡️ [TELEGRAM DEDUPE] Dropping duplicate update_id: ${update.update_id}`);
+    // Resolve target bot config & organization FIRST before looking up any conversation
+    const activeCfg =
+      explicitBotConfig ||
+      (explicitOrgId ? this.getBotConfigForOrg(explicitOrgId) : null) ||
+      this.config ||
+      Object.values(this.configs)[0] ||
+      null;
+    const orgId = (explicitOrgId || activeCfg?.organizationId || 'org_royal').trim();
+    const botKey = activeCfg?.botId || orgId.toLowerCase().replace(/[^a-z0-9_]/g, '');
+
+    // Deduplication check scoped by bot/org: drop duplicate update_id or message_id arriving within 3 minutes
+    if (update.update_id && this.isUpdateProcessed(`upd_${botKey}_${update.update_id}`)) {
+      console.log(`🛡️ [TELEGRAM DEDUPE] Dropping duplicate update_id: ${update.update_id} (${botKey})`);
       return;
     }
-    if (msg?.message_id && this.isUpdateProcessed(`msg_${chatId}_${msg.message_id}`)) {
-      console.log(`🛡️ [TELEGRAM DEDUPE] Dropping duplicate message_id: ${msg.message_id} in chat ${chatId}`);
+    if (msg?.message_id && this.isUpdateProcessed(`msg_${botKey}_${chatId}_${msg.message_id}`)) {
+      console.log(`🛡️ [TELEGRAM DEDUPE] Dropping duplicate message_id: ${msg.message_id} in chat ${chatId} (${botKey})`);
       return;
     }
 
-    // Check if human agent is currently active on this conversation
+    const convId = await chatRepository.resolveTelegramConversationId(orgId, chatId);
     const savedConv = await this.getSavedConversationAsync(convId);
-    const activeCfg = explicitBotConfig || this.getBotConfigForOrg(explicitOrgId || savedConv?.organizationId);
     let isAgentActive = savedConv?.handoverStatus === 'TRANSFERRED_TO_AGENT';
 
     // 3-Minute Agent Inactivity Auto-Handback check
@@ -679,7 +864,7 @@ class TelegramPollingService {
       const elapsed = Date.now() - lastAgentTime;
       if (elapsed >= timeoutMs) {
         console.log(`⏰ [AUTO-HANDBACK ON INBOUND] Agent idle for ${(elapsed / 60000).toFixed(1)} mins on ${convId}. Returning to BOT_HANDLING.`);
-        await this.setHandoverStatus(chatId, 'BOT_HANDLING', undefined, true);
+        await this.setHandoverStatus(chatId, 'BOT_HANDLING', undefined, true, orgId);
         isAgentActive = false;
       }
     }
@@ -689,7 +874,7 @@ class TelegramPollingService {
       if (isAgentActive) {
         console.log(`⏸️ [TELEGRAM RELAY SILENCED] Human Agent is active on ${convId}. Skipping external AI forward.`);
       } else {
-        this.forwardUpdateToExternalBot(update, activeCfg.forwardWebhookUrl);
+        this.forwardUpdateToExternalBot(update, activeCfg.forwardWebhookUrl, orgId, activeCfg);
       }
     }
 
@@ -698,7 +883,6 @@ class TelegramPollingService {
     const senderLast = fromUser?.last_name || '';
     const senderName = [senderFirst, senderLast].filter(Boolean).join(' ') || fromUser?.username || `Telegram Customer (${chatId.slice(-4)})`;
     const username = fromUser?.username ? `@${fromUser.username}` : '';
-    const orgId = explicitOrgId || activeCfg?.organizationId || 'org_royal';
 
     let text = msg?.text || msg?.caption || '';
     let msgType = 'TEXT';
@@ -770,10 +954,12 @@ class TelegramPollingService {
 
     const nowIso = new Date().toISOString();
     this.lastMessageTimestamp = nowIso;
-    const custId = `cust_tg_${chatId}`;
-    const messageId = msg?.message_id ? `msg_tg_${msg.message_id}` : `msg_tg_${Date.now()}`;
+    const custId = savedConv?.customerId || buildScopedTelegramCustId(orgId, chatId);
+    const botScope = activeCfg?.botId || orgId.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const externalMessageId = msg?.message_id ? `${botScope}:${chatId}:${msg.message_id}` : undefined;
+    const messageId = msg?.message_id ? `msg_tg_${botScope}_${chatId}_${msg.message_id}` : `msg_tg_${botScope}_${Date.now()}`;
 
-    console.log(`📨 [TELEGRAM LIVE INBOUND] From: ${senderName} (${chatId}) - "${text}" [org=${orgId}]`);
+    console.log(`📨 [TELEGRAM LIVE INBOUND] From: ${senderName} (${chatId}) - "${text}" [org=${orgId}, conv=${convId}]`);
 
     const currentHandover = savedConv?.handoverStatus || 'BOT_HANDLING';
 
@@ -781,7 +967,7 @@ class TelegramPollingService {
       id: convId,
       organizationId: orgId,
       customerId: custId,
-      channelConnectionId: `chan_tg_${activeCfg?.botId || 'active'}`,
+      channelConnectionId: `chan_tg_${orgId}_${activeCfg?.botId || 'active'}`,
       status: 'ACTIVE',
       handoverStatus: currentHandover,
       channelType: 'TELEGRAM',
@@ -798,7 +984,7 @@ class TelegramPollingService {
         totalSpentMmk: 0,
         identities: [
           {
-            id: `id_${chatId}`,
+            id: `id_${botScope}_${chatId}`,
             channelType: 'TELEGRAM',
             externalId: chatId,
             externalUsername: username,
@@ -815,6 +1001,7 @@ class TelegramPollingService {
       type: msgType,
       content: text,
       mediaUrl,
+      externalMessageId,
       isInternal: false,
       createdAt: nowIso,
     };
@@ -825,13 +1012,13 @@ class TelegramPollingService {
       username,
       phone: extractedPhone,
     });
-    const emitConv = persisted?.conversation || conversation;
+    const emitConv = persisted?.conversation ? { ...persisted.conversation, organizationId: orgId } : conversation;
     const emitMsg = persisted?.message || message;
 
     // Emit live event once to all connected agents in this organization
     if (this.io) {
       const normalizedOrg = (orgId || 'org_royal').toLowerCase().trim();
-      console.log(`⚡ [SOCKET.IO] Emitting chat:incoming_message for conv: ${convId} (org:${normalizedOrg})`);
+      console.log(`⚡ [SOCKET.IO] Emitting chat:incoming_message for conv: ${emitConv.id} (org:${normalizedOrg})`);
       if (normalizedOrg && normalizedOrg !== 'all') {
         this.io.to(`org:${normalizedOrg}`).emit('chat:incoming_message', { conversation: emitConv, message: emitMsg });
       } else {
@@ -841,15 +1028,15 @@ class TelegramPollingService {
 
     // Dispatch Push Notification (FCM) for backgrounded / killed mobile devices
     PushService.notifyOrganization(orgId, {
-      messageId,
-      conversationId: convId,
+      messageId: emitMsg.id,
+      conversationId: emitConv.id,
       title: `${senderName} (Telegram)`,
       body: text,
     }).catch(() => {});
 
     // Auto-Assign only if org has >= 5 seats AND enabled in routing settings
     if (!savedConv) {
-      RoutingService.autoAssignIfEligible(orgId, convId, undefined, this.io).catch(() => {});
+      RoutingService.autoAssignIfEligible(orgId, emitConv.id, undefined, this.io).catch(() => {});
     }
 
     // =========================================================================
@@ -871,12 +1058,12 @@ class TelegramPollingService {
         lowerText.includes('ဒေါင်း');
 
       if (isStartCmd || isGreeting || isApkQuery) {
-        const lastAutoTime = this.lastAutoReplyPerChat.get(chatId) || 0;
+        const lastAutoTime = this.lastAutoReplyPerChat.get(`${botKey}:${chatId}`) || 0;
         if (Date.now() - lastAutoTime < 15000) {
           console.log(`🛡️ [TELEGRAM DEDUPE] Auto-reply already sent to chat ${chatId} within 15s. Skipping duplicate.`);
           return;
         }
-        this.lastAutoReplyPerChat.set(chatId, Date.now());
+        this.lastAutoReplyPerChat.set(`${botKey}:${chatId}`, Date.now());
         const apkUrl = process.env.APK_DOWNLOAD_URL || 'https://tinyurl.com/chatechat-app';
         const webUrl = 'https://chatechat.onrender.com';
 
@@ -908,7 +1095,7 @@ ${webUrl}
         };
 
         console.log(`🤖 [TELEGRAM BOT AUTO-REPLY] Sending APK link & Welcome to Chat ID: ${chatId}`);
-        this.sendMessage(chatId, replyText, 'ChateChat Bot', replyMarkup).catch((e) =>
+        this.sendMessage(chatId, replyText, 'ChateChat Bot', replyMarkup, undefined, orgId).catch((e) =>
           console.warn('⚠️ Telegram auto-reply warning:', e)
         );
       }
@@ -921,15 +1108,15 @@ ${webUrl}
     ) {
       GeminiService.handleLiveTelegramMessage({
         organizationId: orgId,
-        conversationId: convId,
+        conversationId: emitConv.id,
         messageContent: text,
         messageType: msgType,
         mediaUrl,
         sendReply: async (replyText) => {
-          await this.sendMessage(chatId, replyText, 'ChateChat AI Bot');
+          await this.sendMessage(chatId, replyText, 'ChateChat AI Bot', undefined, undefined, orgId);
         },
         triggerHandover: async () => {
-          await this.setHandoverStatus(chatId, 'HUMAN_REQUESTED' as any);
+          await this.setHandoverStatus(chatId, 'HUMAN_REQUESTED' as any, undefined, undefined, orgId);
         },
       }).catch((e) => console.warn('⚠️ Live AI handler warning:', e?.message));
     }
@@ -938,18 +1125,24 @@ ${webUrl}
   /**
    * Relay / Forward raw Telegram Update to external bot server
    */
-  private async forwardUpdateToExternalBot(update: any, forwardUrl: string) {
+  private async forwardUpdateToExternalBot(
+    update: any,
+    forwardUrl: string,
+    orgId: string,
+    _botCfg?: TelegramBotConfig
+  ) {
     try {
-      console.log(`🔄 [TELEGRAM RELAY] Forwarding raw update to: ${forwardUrl}`);
+      console.log(`🔄 [TELEGRAM RELAY] Forwarding raw update to: ${forwardUrl} (org=${orgId})`);
       const res = await fetch(forwardUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'User-Agent': 'ChateChat-Relay/1.0',
           'X-ChateChat-Relay': 'true',
+          'X-ChateChat-Org-Id': orgId,
         },
         body: JSON.stringify(update),
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(25000),
       });
       console.log(`✅ [TELEGRAM RELAY SUCCESS] Forwarded to ${forwardUrl} -> Status: ${res.status}`);
       if (res.ok) {
@@ -962,7 +1155,7 @@ ${webUrl}
               const targetChat = (data.chat_id || update?.message?.chat?.id || update?.callback_query?.message?.chat?.id)?.toString();
               if (targetChat && replyText) {
                 console.log(`🤖 [TELEGRAM RELAY RESPONSE] Auto-dispatching reply from external bot: "${replyText.slice(0, 30)}..."`);
-                await this.sendMessage(targetChat, replyText, data.bot_name || 'AI Bot', data.reply_markup);
+                await this.sendMessage(targetChat, replyText, data.bot_name || 'AI Bot', data.reply_markup, undefined, orgId);
               }
             }
           }
@@ -1019,8 +1212,16 @@ ${webUrl}
     }
   }
 
+  private async resolveConvId(targetId: string, organizationId?: string): Promise<string> {
+    if (targetId.startsWith('conv_')) return targetId;
+    if (organizationId && organizationId !== 'all') {
+      return chatRepository.resolveTelegramConversationId(organizationId, targetId);
+    }
+    return `conv_tg_${extractTelegramChatId(targetId)}`;
+  }
+
   public async markAsRead(targetId: string, organizationId?: string) {
-    const convId = targetId.startsWith('conv_') ? targetId : `conv_tg_${targetId}`;
+    const convId = await this.resolveConvId(targetId, organizationId);
     await chatRepository.markConversationRead(convId, organizationId).catch(() => {});
     try {
       if (!fs.existsSync(CHATS_FILE)) return;
@@ -1036,7 +1237,7 @@ ${webUrl}
 
   public async resolveConversation(targetId: string, organizationId?: string) {
     try {
-      const convId = targetId.startsWith('conv_') ? targetId : `conv_tg_${targetId}`;
+      const convId = await this.resolveConvId(targetId, organizationId);
       await chatRepository.setConversationStatus(convId, 'RESOLVED', 'BOT_HANDLING', organizationId).catch(() => {});
 
       let orgId = organizationId || this.config?.organizationId || 'org_royal';
@@ -1070,7 +1271,7 @@ ${webUrl}
 
   public async reopenConversation(targetId: string, organizationId?: string) {
     try {
-      const convId = targetId.startsWith('conv_') ? targetId : `conv_tg_${targetId}`;
+      const convId = await this.resolveConvId(targetId, organizationId);
       await chatRepository.setConversationStatus(convId, 'ACTIVE', undefined, organizationId).catch(() => {});
       if (fs.existsSync(CHATS_FILE)) {
         const history = JSON.parse(fs.readFileSync(CHATS_FILE, 'utf-8'));
@@ -1088,7 +1289,7 @@ ${webUrl}
 
   public async deleteConversation(targetId: string, organizationId?: string) {
     try {
-      const convId = targetId.startsWith('conv_') ? targetId : `conv_tg_${targetId}`;
+      const convId = await this.resolveConvId(targetId, organizationId);
       await chatRepository.deleteConversation(convId, organizationId).catch(() => {});
       if (fs.existsSync(CHATS_FILE)) {
         const history = JSON.parse(fs.readFileSync(CHATS_FILE, 'utf-8'));
@@ -1110,7 +1311,7 @@ ${webUrl}
     organizationId?: string
   ) {
     try {
-      const convId = targetId.startsWith('conv_') ? targetId : `conv_tg_${targetId}`;
+      const convId = await this.resolveConvId(targetId, organizationId);
       const dbUpdated = await chatRepository
         .updateCustomer(organizationId || 'all', convId, updates)
         .catch(() => null);
@@ -1153,7 +1354,7 @@ ${webUrl}
     extra?: { unreadIncrement?: number; unreadCount?: number; username?: string; phone?: string }
   ): Promise<any | null> {
     const orgId = conv?.organizationId || botConfig?.organizationId || this.config?.organizationId || 'org_royal';
-    const chatId = conv?.externalThreadId || convId.replace(/^conv_tg_/, '');
+    const chatId = extractTelegramChatId(conv?.externalThreadId || convId);
 
     try {
       return await chatRepository.saveTelegramMessage({
@@ -1326,22 +1527,27 @@ ${webUrl}
   }
 
   public async setHandoverStatus(
-    chatId: string,
+    chatIdOrConvId: string,
     status: 'BOT_HANDLING' | 'TRANSFERRED_TO_AGENT' | 'RESOLVED',
     agentName?: string,
     isAutoHandback?: boolean,
     explicitOrgId?: string
   ) {
-    const convId = `conv_tg_${chatId}`;
-    const savedConv = await this.getSavedConversationAsync(convId);
-    const orgId = explicitOrgId || savedConv?.organizationId || this.config?.organizationId || 'org_royal';
+    const cleanChatId = extractTelegramChatId(chatIdOrConvId);
+    const resolved = explicitOrgId
+      ? { orgId: explicitOrgId.trim(), botCfg: this.getBotConfigForOrg(explicitOrgId) }
+      : await this.resolveOrgForExternalCallback(cleanChatId);
+    const orgId = resolved.orgId;
+    const convId = chatIdOrConvId.startsWith('conv_')
+      ? chatIdOrConvId
+      : await chatRepository.resolveTelegramConversationId(orgId, cleanChatId);
     const nowIso = new Date().toISOString();
-    const updatePayload: any = { id: convId, organizationId: orgId, externalThreadId: chatId, handoverStatus: status };
+    const updatePayload: any = { id: convId, organizationId: orgId, externalThreadId: cleanChatId, handoverStatus: status };
     if (agentName) updatePayload.assignedAgentName = agentName;
     if (status === 'TRANSFERRED_TO_AGENT') updatePayload.lastAgentMessageAt = nowIso;
 
     const sysMsg = {
-      id: `sys_${Date.now()}`,
+      id: `sys_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       conversationId: convId,
       senderType: 'SYSTEM',
       senderName: 'ChateChat System',
@@ -1354,29 +1560,43 @@ ${webUrl}
       isInternal: true,
       createdAt: nowIso,
     };
-    await this.persistTelegramMessage(convId, updatePayload, sysMsg);
+    const persisted = await this.persistTelegramMessage(convId, updatePayload, sysMsg, resolved.botCfg || undefined);
+    const finalConvId = persisted?.conversation?.id || convId;
 
     if (this.io) {
       const normalizedOrg = orgId.toLowerCase().trim();
       this.io.to(`org:${normalizedOrg}`).emit('chat:incoming_message', {
-        conversation: { id: convId, organizationId: orgId, handoverStatus: status },
-        message: sysMsg,
+        conversation: { id: finalConvId, organizationId: orgId, handoverStatus: status },
+        message: persisted?.message || { ...sysMsg, conversationId: finalConvId },
       });
     }
 
-    return { success: true, handoverStatus: status };
+    return { success: true, handoverStatus: status, conversationId: finalConvId };
   }
 
   /**
    * Record external AI / Bot outbound replies directly into ChateChat conversation history
    */
-  public async recordBotReply(chatId: string, text: string, botName = 'AI Bot', organizationId?: string) {
-    const convId = `conv_tg_${chatId}`;
+  public async recordBotReply(
+    chatIdOrConvId: string,
+    text: string,
+    botName = 'AI Bot',
+    organizationId?: string,
+    opts?: { botId?: string; botToken?: string }
+  ) {
+    const cleanChatId = extractTelegramChatId(chatIdOrConvId);
+    const resolved = await this.resolveOrgForExternalCallback(cleanChatId, {
+      organizationId,
+      botId: opts?.botId,
+      botToken: opts?.botToken,
+    });
+    const resolvedOrg = resolved.orgId;
+    const convId = chatIdOrConvId.startsWith('conv_')
+      ? chatIdOrConvId
+      : await chatRepository.resolveTelegramConversationId(resolvedOrg, cleanChatId);
     const nowIso = new Date().toISOString();
-    const savedConv = await this.getSavedConversationAsync(convId);
-    const resolvedOrg = organizationId || savedConv?.organizationId || this.config?.organizationId || 'org_royal';
     const botMsg = {
-      id: `msg_bot_${Date.now()}`,
+      id: `msg_bot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       conversationId: convId,
       senderType: 'BOT',
       senderName: botName,
@@ -1385,43 +1605,53 @@ ${webUrl}
       isInternal: false,
       createdAt: nowIso,
     };
-    await this.persistTelegramMessage(
+    const persisted = await this.persistTelegramMessage(
       convId,
-      { id: convId, organizationId: resolvedOrg, externalThreadId: chatId, lastMessageSnippet: text, lastMessageAt: nowIso },
-      botMsg
+      { id: convId, organizationId: resolvedOrg, externalThreadId: cleanChatId, lastMessageSnippet: text, lastMessageAt: nowIso },
+      botMsg,
+      resolved.botCfg || undefined
     );
+    const finalConvId = persisted?.conversation?.id || convId;
+    const finalMsg = persisted?.message || { ...botMsg, conversationId: finalConvId };
 
     if (this.io) {
       const orgId = resolvedOrg.toLowerCase().trim();
       const payload = {
-        conversation: { id: convId, organizationId: orgId, lastMessageSnippet: text, lastMessageAt: nowIso },
-        message: botMsg,
-        conversationId: convId,
+        conversation: { id: finalConvId, organizationId: orgId, lastMessageSnippet: text, lastMessageAt: nowIso },
+        message: finalMsg,
+        conversationId: finalConvId,
       };
       this.io.to(`org:${orgId}`).emit('chat:outgoing_message', payload);
     }
 
-    return { success: true };
+    return { success: true, organizationId: resolvedOrg, conversationId: finalConvId };
   }
 
   /**
    * Send outbound reply directly to the customer on Telegram!
    */
   public async sendMessage(
-    chatId: string,
+    chatIdOrConvId: string,
     text: string,
     agentName: string = 'ChateChat Bot',
     replyMarkup?: any,
     clientMessageId?: string,
     organizationId?: string
   ): Promise<{ success: boolean; externalMessageId?: string; clientMessageId?: string; error?: string }> {
-    const convId = `conv_tg_${chatId}`;
-    const savedConv = await this.getSavedConversationAsync(convId);
-    const botCfg = this.getBotConfigForOrg(organizationId || savedConv?.organizationId) || this.config;
+    const cleanChatId = extractTelegramChatId(chatIdOrConvId);
+    const resolved = organizationId
+      ? { orgId: organizationId.trim(), botCfg: this.getBotConfigForOrg(organizationId) || this.config }
+      : await this.resolveOrgForExternalCallback(cleanChatId);
+    const botCfg = resolved.botCfg || this.config;
 
     if (!botCfg?.token) {
       return { success: false, error: 'Telegram Bot is not connected or active' };
     }
+
+    const targetOrgRaw = (organizationId || botCfg.organizationId || 'org_royal').trim();
+    const convId = chatIdOrConvId.startsWith('conv_')
+      ? chatIdOrConvId
+      : await chatRepository.resolveTelegramConversationId(targetOrgRaw, cleanChatId);
 
     if (clientMessageId) {
       const lastSentTime = this.sentClientMessageIds.get(clientMessageId);
@@ -1439,9 +1669,9 @@ ${webUrl}
     }
 
     try {
-      console.log(`📤 [TELEGRAM OUTBOUND] Sending reply to Chat ID [${chatId}] via @${botCfg.username}: "${text.slice(0, 50)}..."`);
+      console.log(`📤 [TELEGRAM OUTBOUND] Sending reply to Chat ID [${cleanChatId}] via @${botCfg.username}: "${text.slice(0, 50)}..."`);
       const bodyPayload: any = {
-        chat_id: chatId,
+        chat_id: cleanChatId,
         text,
         parse_mode: 'HTML',
       };
@@ -1458,7 +1688,7 @@ ${webUrl}
       // Handle Telegram Rate Limit (429 Too Many Requests) with automatic retry
       if (!data?.ok && data?.error_code === 429) {
         const retryAfterMs = ((data.parameters?.retry_after || 1) * 1000) + 200;
-        console.warn(`⏳ [TELEGRAM RATE LIMIT 429] Waiting ${retryAfterMs}ms before retrying for Chat [${chatId}]...`);
+        console.warn(`⏳ [TELEGRAM RATE LIMIT 429] Waiting ${retryAfterMs}ms before retrying for Chat [${cleanChatId}]...`);
         await new Promise((resolve) => setTimeout(resolve, retryAfterMs));
         data = (await telegramFetch(`https://api.telegram.org/bot${botCfg.token}/sendMessage`, {
           method: 'POST',
@@ -1470,7 +1700,7 @@ ${webUrl}
       // If HTML parse fails, retry with plain text
       if (!data?.ok && (data?.description?.includes('can\'t parse entities') || data?.description?.includes('entity'))) {
         const plainPayload: any = {
-          chat_id: chatId,
+          chat_id: cleanChatId,
           text: text.replace(/<[^>]*>?/gm, ''),
         };
         if (replyMarkup) {
@@ -1498,9 +1728,12 @@ ${webUrl}
         console.log(`✅ [TELEGRAM OUTBOUND SUCCESS] Delivered to Telegram Message ID: ${data.result?.message_id}`);
         const nowIso = new Date().toISOString();
         const isHumanAgent = agentName !== 'ChateChat Bot' && !agentName.toLowerCase().includes('bot');
-        const targetOrg = (botCfg.organizationId || savedConv?.organizationId || organizationId || 'org_royal').toLowerCase().trim();
+        const targetOrg = targetOrgRaw.toLowerCase();
+        const botScope = botCfg.botId || targetOrg.replace(/[^a-z0-9]/g, '');
+        const tgMsgIdStr = data.result?.message_id?.toString();
 
-        const outId = data.result?.message_id ? `msg_agent_${data.result.message_id}` : `msg_agent_${Date.now()}`;
+        const outId = tgMsgIdStr ? `msg_agent_${botScope}_${cleanChatId}_${tgMsgIdStr}` : `msg_agent_${botScope}_${Date.now()}`;
+        const externalMessageId = tgMsgIdStr ? `${botScope}:${cleanChatId}:${tgMsgIdStr}` : undefined;
         const agentMsg = {
           id: outId,
           clientMessageId,
@@ -1510,14 +1743,14 @@ ${webUrl}
           type: 'TEXT',
           content: text,
           isInternal: false,
-          externalMessageId: data.result?.message_id?.toString(),
+          externalMessageId,
           createdAt: nowIso,
         };
 
         const convUpdates: any = {
           id: convId,
-          organizationId: targetOrg,
-          externalThreadId: chatId,
+          organizationId: targetOrgRaw,
+          externalThreadId: cleanChatId,
           lastMessageSnippet: text,
           lastMessageAt: nowIso,
           unreadCount: 0,
@@ -1528,19 +1761,21 @@ ${webUrl}
           convUpdates.lastAgentMessageAt = nowIso;
         }
 
-        await this.persistTelegramMessage(convId, convUpdates, agentMsg, botCfg, { unreadCount: 0 });
+        const persisted = await this.persistTelegramMessage(convId, convUpdates, agentMsg, botCfg, { unreadCount: 0 });
+        const finalConvId = persisted?.conversation?.id || convId;
+        const finalMsg = persisted?.message ? { ...persisted.message, clientMessageId } : agentMsg;
 
         if (this.io) {
           const payload = {
-            conversation: { id: convId, organizationId: targetOrg, lastMessageSnippet: text, lastMessageAt: nowIso, handoverStatus: convUpdates.handoverStatus || 'BOT_HANDLING' },
-            message: agentMsg,
-            conversationId: convId,
+            conversation: { id: finalConvId, organizationId: targetOrg, lastMessageSnippet: text, lastMessageAt: nowIso, handoverStatus: convUpdates.handoverStatus || 'BOT_HANDLING' },
+            message: finalMsg,
+            conversationId: finalConvId,
             clientMessageId,
           };
           this.io.to(`org:${targetOrg}`).emit('chat:outgoing_message', payload);
           this.io.to(`org:${targetOrg}`).emit('chat:message_delivered', {
-            conversationId: convId,
-            messageId: outId,
+            conversationId: finalConvId,
+            messageId: finalMsg.id,
             clientMessageId,
             deliveredAt: nowIso,
           });
@@ -1548,7 +1783,7 @@ ${webUrl}
 
         return {
           success: true,
-          externalMessageId: data.result?.message_id?.toString(),
+          externalMessageId: tgMsgIdStr,
           clientMessageId,
         };
       }
@@ -1567,7 +1802,7 @@ ${webUrl}
    * Send outbound Image / Voice / Video / Document directly to Telegram customer
    */
   public async sendMediaMessage(
-    chatId: string,
+    chatIdOrConvId: string,
     params: {
       mediaId: string;
       messageType: 'IMAGE' | 'AUDIO' | 'VIDEO' | 'FILE';
@@ -1580,13 +1815,20 @@ ${webUrl}
     clientMessageId?: string,
     organizationId?: string
   ): Promise<{ success: boolean; externalMessageId?: string; message?: any; error?: string }> {
-    const convId = `conv_tg_${chatId}`;
-    const savedConv = await this.getSavedConversationAsync(convId);
-    const botCfg = this.getBotConfigForOrg(organizationId || savedConv?.organizationId) || this.config;
+    const cleanChatId = extractTelegramChatId(chatIdOrConvId);
+    const resolved = organizationId
+      ? { orgId: organizationId.trim(), botCfg: this.getBotConfigForOrg(organizationId) || this.config }
+      : await this.resolveOrgForExternalCallback(cleanChatId);
+    const botCfg = resolved.botCfg || this.config;
 
     if (!botCfg?.token) {
       return { success: false, error: 'Telegram Bot is not connected or active' };
     }
+
+    const targetOrgRaw = (organizationId || botCfg.organizationId || 'org_royal').trim();
+    const convId = chatIdOrConvId.startsWith('conv_')
+      ? chatIdOrConvId
+      : await chatRepository.resolveTelegramConversationId(targetOrgRaw, cleanChatId);
 
     const endpoint =
       params.messageType === 'IMAGE'
@@ -1610,7 +1852,7 @@ ${webUrl}
 
     try {
       const form = new FormData();
-      form.append('chat_id', chatId);
+      form.append('chat_id', cleanChatId);
       const blob = new Blob([new Uint8Array(params.buffer)], { type: params.mimeType || 'application/octet-stream' });
       form.append(fieldName, blob as any, params.filename || 'file');
       if (params.caption && params.caption.trim()) {
@@ -1628,8 +1870,11 @@ ${webUrl}
       }
 
       const nowIso = new Date().toISOString();
-      const targetOrg = (botCfg.organizationId || savedConv?.organizationId || organizationId || 'org_royal').toLowerCase().trim();
-      const outId = data.result?.message_id ? `msg_agent_${data.result.message_id}` : `msg_agent_${Date.now()}`;
+      const targetOrg = targetOrgRaw.toLowerCase();
+      const botScope = botCfg.botId || targetOrg.replace(/[^a-z0-9]/g, '');
+      const tgMsgIdStr = data.result?.message_id?.toString();
+      const outId = tgMsgIdStr ? `msg_agent_${botScope}_${cleanChatId}_${tgMsgIdStr}` : `msg_agent_${botScope}_${Date.now()}`;
+      const externalMessageId = tgMsgIdStr ? `${botScope}:${cleanChatId}:${tgMsgIdStr}` : undefined;
       const mediaUrl = `/api/v1/media/${params.mediaId}`;
       const displayContent =
         params.caption?.trim() ||
@@ -1651,16 +1896,16 @@ ${webUrl}
         content: displayContent,
         mediaUrl,
         isInternal: false,
-        externalMessageId: data.result?.message_id?.toString(),
+        externalMessageId,
         createdAt: nowIso,
       };
 
-      await this.persistTelegramMessage(
+      const persisted = await this.persistTelegramMessage(
         convId,
         {
           id: convId,
-          organizationId: targetOrg,
-          externalThreadId: chatId,
+          organizationId: targetOrgRaw,
+          externalThreadId: cleanChatId,
           handoverStatus: 'TRANSFERRED_TO_AGENT',
           lastMessageSnippet: displayContent,
           lastMessageAt: nowIso,
@@ -1670,23 +1915,25 @@ ${webUrl}
         botCfg,
         { unreadCount: 0 }
       );
+      const finalConvId = persisted?.conversation?.id || convId;
+      const finalMsg = persisted?.message ? { ...persisted.message, clientMessageId } : agentMsg;
 
       if (this.io) {
           this.io.to(`org:${targetOrg}`).emit('chat:outgoing_message', {
             conversation: {
-              id: convId,
+              id: finalConvId,
               organizationId: targetOrg,
               lastMessageSnippet: displayContent,
               lastMessageAt: nowIso,
               handoverStatus: 'TRANSFERRED_TO_AGENT',
             },
-            message: agentMsg,
-            conversationId: convId,
+            message: finalMsg,
+            conversationId: finalConvId,
             clientMessageId,
           });
           this.io.to(`org:${targetOrg}`).emit('chat:message_delivered', {
-            conversationId: convId,
-            messageId: agentMsg.id,
+            conversationId: finalConvId,
+            messageId: finalMsg.id,
             clientMessageId,
             deliveredAt: nowIso,
           });
@@ -1694,8 +1941,8 @@ ${webUrl}
 
       return {
         success: true,
-        externalMessageId: data.result?.message_id?.toString(),
-        message: agentMsg,
+        externalMessageId: tgMsgIdStr,
+        message: finalMsg,
       };
     } catch (err: any) {
       return { success: false, error: err?.message || 'Failed to send media message' };
@@ -1708,10 +1955,11 @@ ${webUrl}
    * Forward "typing" chat action to Telegram customer (throttled to every 4s)
    */
   public async sendTypingAction(chatId: string, organizationId?: string): Promise<void> {
+    const cleanChatId = extractTelegramChatId(chatId);
     const botCfg = this.getBotConfigForOrg(organizationId);
-    if (!botCfg?.token || !chatId) return;
+    if (!botCfg?.token || !cleanChatId) return;
 
-    const key = `${botCfg.botId || 'bot'}:${chatId}`;
+    const key = `${botCfg.botId || 'bot'}:${cleanChatId}`;
     const now = Date.now();
     const last = this.typingThrottle.get(key) || 0;
     if (now - last < 4000) return;
@@ -1724,7 +1972,7 @@ ${webUrl}
     await telegramFetch(`https://api.telegram.org/bot${botCfg.token}/sendChatAction`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: { chat_id: chatId, action: 'typing' },
+      body: { chat_id: cleanChatId, action: 'typing' },
     }).catch(() => {});
   }
 

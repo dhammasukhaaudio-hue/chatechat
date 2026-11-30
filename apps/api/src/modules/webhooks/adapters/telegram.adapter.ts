@@ -97,7 +97,7 @@ export class TelegramAdapter implements IChannelAdapter {
     credentials: Record<string, any>,
     payload: OutboundMessagePayload
   ): Promise<{ success: boolean; externalMessageId?: string; error?: string }> {
-    const botToken = credentials.botToken;
+    const botToken = credentials.botToken || credentials.token;
     if (!botToken) {
       return { success: false, error: 'Missing Telegram botToken in credentials' };
     }

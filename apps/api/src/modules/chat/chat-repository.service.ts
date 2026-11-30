@@ -8,6 +8,29 @@ export interface PaginationResult<T> {
   hasMore: boolean;
 }
 
+export function extractTelegramChatId(idOrChatId: string): string {
+  const raw = String(idOrChatId || '').trim();
+  const stripped = raw.replace(/^conv_tg_/, '').replace(/^tg_/, '');
+  if (stripped.includes('__')) {
+    const parts = stripped.split('__');
+    const tail = parts[parts.length - 1];
+    if (tail) return tail;
+  }
+  return stripped;
+}
+
+export function buildScopedTelegramConvId(organizationId: string, chatId: string): string {
+  const cleanOrg = (organizationId || 'org_royal').trim().toLowerCase();
+  const cleanChat = extractTelegramChatId(chatId);
+  return `conv_tg_${cleanOrg}__${cleanChat}`;
+}
+
+export function buildScopedTelegramCustId(organizationId: string, chatId: string): string {
+  const cleanOrg = (organizationId || 'org_royal').trim().toLowerCase();
+  const cleanChat = extractTelegramChatId(chatId);
+  return `cust_tg_${cleanOrg}__${cleanChat}`;
+}
+
 const VALID_MSG_TYPES = new Set(['TEXT', 'IMAGE', 'FILE', 'AUDIO', 'VIDEO', 'STICKER', 'NOTE']);
 const VALID_SENDER_TYPES = new Set(['CUSTOMER', 'AGENT', 'BOT', 'SYSTEM']);
 
@@ -81,6 +104,36 @@ class ChatRepositoryService {
     }
   }
 
+  public async resolveTelegramConversationId(organizationId: string, chatIdOrConvId: string): Promise<string> {
+    const cleanOrg = (organizationId || 'org_royal').trim();
+    const raw = String(chatIdOrConvId || '').trim();
+    const chatId = extractTelegramChatId(raw);
+
+    if (raw.startsWith('conv_tg_') && cleanOrg !== 'all') {
+      const owned = await prisma.conversation
+        .findFirst({ where: { id: raw, organizationId: cleanOrg }, select: { id: true } })
+        .catch(() => null);
+      if (owned) return owned.id;
+    }
+
+    if (cleanOrg !== 'all') {
+      const existingByThread = await prisma.conversation
+        .findFirst({
+          where: {
+            organizationId: cleanOrg,
+            channelType: 'TELEGRAM',
+            externalThreadId: chatId,
+          },
+          orderBy: { lastMessageAt: 'desc' },
+          select: { id: true },
+        })
+        .catch(() => null);
+      if (existingByThread) return existingByThread.id;
+    }
+
+    return buildScopedTelegramConvId(cleanOrg, chatId);
+  }
+
   public async ensureTelegramChannel(
     orgId: string,
     botConfig?: {
@@ -93,39 +146,116 @@ class ChatRepositoryService {
       forwardWebhookUrl?: string;
       disableAutoReply?: boolean;
       webhookUrl?: string;
+      webhookSecret?: string;
     }
   ): Promise<string> {
     await this.ensureOrganization(orgId);
     const identifier = botConfig?.username || botConfig?.botId || `tg_${orgId}`;
     const encryptedToken = botConfig?.token ? encryptSecret(decryptSecret(botConfig.token)) : undefined;
 
-    const existing = await prisma.channelConnection.findFirst({
-      where: {
-        organizationId: orgId,
-        channelType: 'TELEGRAM',
-      },
-    });
+    let existing = botConfig?.username
+      ? await prisma.channelConnection
+          .findFirst({
+            where: {
+              organizationId: orgId,
+              channelType: 'TELEGRAM',
+              identifier: botConfig.username,
+            },
+          })
+          .catch(() => null)
+      : null;
+
+    if (!existing) {
+      existing = await prisma.channelConnection
+        .findFirst({
+          where: {
+            organizationId: orgId,
+            channelType: 'TELEGRAM',
+            isActive: true,
+          },
+          orderBy: { updatedAt: 'desc' },
+        })
+        .catch(() => null);
+    }
+
+    if (!existing) {
+      existing = await prisma.channelConnection
+        .findFirst({
+          where: {
+            organizationId: orgId,
+            channelType: 'TELEGRAM',
+          },
+          orderBy: { updatedAt: 'desc' },
+        })
+        .catch(() => null);
+    }
 
     if (existing) {
       if (botConfig) {
         const prevCreds = (existing.credentials as Record<string, any>) || {};
+        // Avoid unique constraint collision on (organizationId, channelType, identifier)
+        let safeIdentifier = identifier;
+        if (existing.identifier !== identifier) {
+          const conflict = await prisma.channelConnection
+            .findFirst({
+              where: {
+                organizationId: orgId,
+                channelType: 'TELEGRAM',
+                identifier,
+                NOT: { id: existing.id },
+              },
+              select: { id: true },
+            })
+            .catch(() => null);
+          if (conflict) {
+            // Switch to the matching row instead
+            await prisma.channelConnection
+              .update({
+                where: { id: conflict.id },
+                data: {
+                  accountName: botConfig.firstName || 'Telegram Bot',
+                  isActive: botConfig.isActive ?? true,
+                  credentials: {
+                    ...(encryptedToken ? { token: encryptedToken } : {}),
+                    ...(botConfig.botId ? { botId: botConfig.botId } : {}),
+                    ...(botConfig.webhookSecret ? { webhookSecret: botConfig.webhookSecret } : {}),
+                  },
+                  ...(botConfig.webhookSecret ? { webhookSecret: botConfig.webhookSecret } : {}),
+                  metadata: {
+                    mode: botConfig.mode || 'POLLING',
+                    forwardWebhookUrl: botConfig.forwardWebhookUrl || null,
+                    disableAutoReply: !!botConfig.disableAutoReply,
+                    webhookUrl: botConfig.webhookUrl || null,
+                    botId: botConfig.botId || null,
+                  },
+                  syncStatus: botConfig.isActive === false ? 'PAUSED' : 'HEALTHY',
+                },
+              })
+              .catch(() => {});
+            return conflict.id;
+          }
+        }
+
         await prisma.channelConnection
           .update({
             where: { id: existing.id },
             data: {
               accountName: botConfig.firstName || existing.accountName,
-              identifier,
+              identifier: safeIdentifier,
               isActive: botConfig.isActive ?? existing.isActive,
               credentials: {
                 ...prevCreds,
                 ...(encryptedToken ? { token: encryptedToken } : {}),
                 ...(botConfig.botId ? { botId: botConfig.botId } : {}),
+                ...(botConfig.webhookSecret ? { webhookSecret: botConfig.webhookSecret } : {}),
               },
+              ...(botConfig.webhookSecret ? { webhookSecret: botConfig.webhookSecret } : {}),
               metadata: {
                 mode: botConfig.mode || 'POLLING',
                 forwardWebhookUrl: botConfig.forwardWebhookUrl || null,
                 disableAutoReply: !!botConfig.disableAutoReply,
                 webhookUrl: botConfig.webhookUrl || null,
+                botId: botConfig.botId || null,
               },
               syncStatus: botConfig.isActive === false ? 'PAUSED' : 'HEALTHY',
             },
@@ -135,7 +265,7 @@ class ChatRepositoryService {
       return existing.id;
     }
 
-    const createdId = botConfig?.botId ? `chan_tg_${botConfig.botId}` : `chan_tg_${orgId}`;
+    const createdId = botConfig?.botId ? `chan_tg_${orgId}_${botConfig.botId}` : `chan_tg_${orgId}`;
     try {
       const created = await prisma.channelConnection.upsert({
         where: {
@@ -159,13 +289,16 @@ class ChatRepositoryService {
           credentials: {
             ...(encryptedToken ? { token: encryptedToken } : {}),
             ...(botConfig?.botId ? { botId: botConfig.botId } : {}),
+            ...(botConfig?.webhookSecret ? { webhookSecret: botConfig.webhookSecret } : {}),
           },
+          webhookSecret: botConfig?.webhookSecret || null,
           metadata: botConfig
             ? {
                 mode: botConfig.mode || 'POLLING',
                 forwardWebhookUrl: botConfig.forwardWebhookUrl || null,
                 disableAutoReply: !!botConfig.disableAutoReply,
                 webhookUrl: botConfig.webhookUrl || null,
+                botId: botConfig.botId || null,
               }
             : {},
           syncStatus: 'HEALTHY',
@@ -378,17 +511,44 @@ class ChatRepositoryService {
     };
   }): Promise<any> {
     const orgId = (params.organizationId || 'org_royal').trim();
+    const chatId = extractTelegramChatId(params.chatId || params.convId);
+    const targetConvId = await this.resolveTelegramConversationId(orgId, params.convId || chatId);
     const channelId = await this.ensureTelegramChannel(orgId, params.botConfig);
-    const custId = params.customerData?.id || `cust_tg_${params.chatId}`;
+    const scopedCustId = buildScopedTelegramCustId(orgId, chatId);
 
-    // 1. Upsert Customer without clobbering existing CRM phone/address/city
-    let customer = await prisma.customer.findUnique({ where: { id: custId } }).catch(() => null);
+    // 1. Resolve or Create Customer strictly isolated inside orgId (never touch another org's cust_tg_<chatId>)
+    const candidateCustIds = [params.customerData?.id || '', scopedCustId, `cust_tg_${chatId}`].filter(Boolean);
+    let customer =
+      (
+        await prisma.customerChannelIdentity
+          .findFirst({
+            where: {
+              channelType: 'TELEGRAM',
+              externalId: chatId,
+              customer: { organizationId: orgId },
+            },
+            include: { customer: true },
+          })
+          .catch(() => null)
+      )?.customer || null;
+
+    if (!customer) {
+      customer = await prisma.customer
+        .findFirst({
+          where: {
+            organizationId: orgId,
+            id: { in: candidateCustIds },
+          },
+        })
+        .catch(() => null);
+    }
+
     if (!customer) {
       customer = await prisma.customer.create({
         data: {
-          id: custId,
+          id: scopedCustId,
           organizationId: orgId,
-          name: params.customerData?.name || `Telegram Customer (${params.chatId.slice(-4)})`,
+          name: params.customerData?.name || `Telegram Customer (${chatId.slice(-4)})`,
           phone: params.customerData?.phone || null,
           tags: params.customerData?.tags || ['Telegram Real Customer'],
           lastActiveAt: new Date(),
@@ -396,7 +556,7 @@ class ChatRepositoryService {
       });
     } else {
       customer = await prisma.customer.update({
-        where: { id: custId },
+        where: { id: customer.id },
         data: {
           name: customer.name || params.customerData?.name || undefined,
           phone: params.customerData?.phone || customer.phone || undefined,
@@ -410,25 +570,26 @@ class ChatRepositoryService {
         where: {
           channelConnectionId_externalId: {
             channelConnectionId: channelId,
-            externalId: params.chatId,
+            externalId: chatId,
           },
         },
         update: {
+          customerId: customer.id,
           externalUsername: params.customerData?.username || undefined,
         },
         create: {
           customerId: customer.id,
           channelConnectionId: channelId,
           channelType: 'TELEGRAM',
-          externalId: params.chatId,
+          externalId: chatId,
           externalUsername: params.customerData?.username || null,
         },
       })
       .catch(() => {});
 
-    // 2. Upsert Conversation
-    let conv = await prisma.conversation.findUnique({
-      where: { id: params.convId },
+    // 2. Upsert Conversation strictly scoped to orgId (never hijack another org's conversation!)
+    let conv = await prisma.conversation.findFirst({
+      where: { id: targetConvId, organizationId: orgId },
       include: { customer: { include: { identities: true } }, assignedAgent: { select: { id: true, name: true, avatarUrl: true } } },
     });
 
@@ -436,14 +597,14 @@ class ChatRepositoryService {
     if (!conv) {
       conv = await prisma.conversation.create({
         data: {
-          id: params.convId,
+          id: targetConvId,
           organizationId: orgId,
           customerId: customer.id,
           channelConnectionId: channelId,
           status: normalizeConvStatus(convUpd.status || 'ACTIVE'),
           handoverStatus: normalizeHandover(convUpd.handoverStatus || 'BOT_HANDLING'),
           channelType: 'TELEGRAM',
-          externalThreadId: params.chatId,
+          externalThreadId: chatId,
           unreadCount: convUpd.unreadCount ?? (convUpd.unreadIncrement || 0),
           lastMessageSnippet: convUpd.lastMessageSnippet || '',
           lastMessageAt: convUpd.lastMessageAt || new Date(),
@@ -452,8 +613,9 @@ class ChatRepositoryService {
       });
     } else {
       conv = await prisma.conversation.update({
-        where: { id: params.convId },
+        where: { id: conv.id },
         data: {
+          channelConnectionId: channelId,
           ...(convUpd.status ? { status: normalizeConvStatus(convUpd.status) } : {}),
           ...(convUpd.handoverStatus ? { handoverStatus: normalizeHandover(convUpd.handoverStatus) } : {}),
           ...(convUpd.lastMessageSnippet !== undefined ? { lastMessageSnippet: convUpd.lastMessageSnippet } : {}),
@@ -468,7 +630,7 @@ class ChatRepositoryService {
       });
     }
 
-    // 3. Create Message if provided & not duplicate
+    // 3. Create Message if provided & not duplicate (dedupe scoped to this conversationId)
     let savedMsg: any = null;
     if (params.message) {
       const m = params.message;
@@ -482,6 +644,7 @@ class ChatRepositoryService {
       const existingMsg = await prisma.message
         .findFirst({
           where: {
+            conversationId: conv.id,
             OR: [
               { id: m.id },
               ...(m.externalMessageId ? [{ externalMessageId: m.externalMessageId }] : []),
@@ -496,7 +659,7 @@ class ChatRepositoryService {
         savedMsg = await prisma.message.create({
           data: {
             id: m.id,
-            conversationId: params.convId,
+            conversationId: conv.id,
             senderType: normalizeSenderType(m.senderType),
             senderId: validSenderId,
             senderName: m.senderName,
@@ -668,7 +831,11 @@ class ChatRepositoryService {
   }
 
   public async markConversationRead(targetId: string, organizationId?: string) {
-    const convId = targetId.startsWith('conv_') ? targetId : `conv_tg_${targetId}`;
+    const convId = targetId.startsWith('conv_')
+      ? targetId
+      : organizationId && organizationId !== 'all'
+      ? await this.resolveTelegramConversationId(organizationId, targetId)
+      : `conv_tg_${extractTelegramChatId(targetId)}`;
     const where: any = { id: convId };
     if (organizationId && organizationId !== 'all') where.organizationId = organizationId;
     await prisma.conversation.updateMany({ where, data: { unreadCount: 0 } }).catch(() => {});
@@ -680,7 +847,11 @@ class ChatRepositoryService {
     handoverStatus?: 'BOT_HANDLING' | 'TRANSFERRED_TO_AGENT' | 'RESOLVED',
     organizationId?: string
   ) {
-    const convId = targetId.startsWith('conv_') ? targetId : `conv_tg_${targetId}`;
+    const convId = targetId.startsWith('conv_')
+      ? targetId
+      : organizationId && organizationId !== 'all'
+      ? await this.resolveTelegramConversationId(organizationId, targetId)
+      : `conv_tg_${extractTelegramChatId(targetId)}`;
     const where: any = { id: convId };
     if (organizationId && organizationId !== 'all') where.organizationId = organizationId;
     await prisma.conversation
@@ -696,7 +867,11 @@ class ChatRepositoryService {
   }
 
   public async deleteConversation(targetId: string, organizationId?: string) {
-    const convId = targetId.startsWith('conv_') ? targetId : `conv_tg_${targetId}`;
+    const convId = targetId.startsWith('conv_')
+      ? targetId
+      : organizationId && organizationId !== 'all'
+      ? await this.resolveTelegramConversationId(organizationId, targetId)
+      : `conv_tg_${extractTelegramChatId(targetId)}`;
     const where: any = { id: convId };
     if (organizationId && organizationId !== 'all') where.organizationId = organizationId;
     const conv = await prisma.conversation.findFirst({ where, select: { id: true } }).catch(() => null);

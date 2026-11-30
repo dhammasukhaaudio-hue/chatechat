@@ -16,6 +16,7 @@ interface ChannelItem {
   webhookUrl: string;
   description: string;
   forwardWebhookUrl?: string;
+  disableAutoReply?: boolean;
   mode?: string;
 }
 
@@ -174,8 +175,10 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
                   ? 'မချိတ်ဆက်ရသေးပါ'
                   : 'Not Connected',
                 pageId: remote.identifier || c.pageId,
+                webhookUrl: remote.webhookUrl || c.webhookUrl,
                 mode: remote.mode || c.mode,
                 forwardWebhookUrl: remote.forwardWebhookUrl || c.forwardWebhookUrl,
+                disableAutoReply: remote.disableAutoReply ?? c.disableAutoReply,
               };
             }
             return c;
@@ -206,10 +209,33 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
   // ==========================================
   // CONNECT TELEGRAM BOT
   // ==========================================
+  const isTelegramAlreadyActive = !!channels.find((c) => c.type === 'TELEGRAM' && c.isActive);
+
+  const openTelegramModal = (channel?: ChannelItem) => {
+    const tg = channel || channels.find((c) => c.type === 'TELEGRAM');
+    setConnectError(null);
+    setConnectSuccess(null);
+    if (tg?.mode === 'WEBHOOK_RELAY') {
+      setIntegrationMode('WEBHOOK_RELAY');
+      setForwardWebhookUrl(tg.forwardWebhookUrl || '');
+      setDisableAutoReply(tg.disableAutoReply ?? true);
+    } else {
+      setIntegrationMode('STANDALONE');
+      setForwardWebhookUrl(tg?.forwardWebhookUrl || '');
+      setDisableAutoReply(false);
+    }
+    setIsTelegramModalOpen(true);
+  };
+
   const handleConnectTelegram = async () => {
     const cleanToken = telegramToken.trim();
-    if (!cleanToken) {
+    if (!cleanToken && !isTelegramAlreadyActive) {
       setConnectError('Telegram Bot Token ထည့်သွင်းရန် လိုအပ်ပါသည်');
+      return;
+    }
+    const cleanForward = forwardWebhookUrl.trim();
+    if (integrationMode === 'WEBHOOK_RELAY' && cleanForward && !/^https?:\/\/.+/i.test(cleanForward)) {
+      setConnectError('Forward Webhook URL သည် http:// သို့မဟုတ် https:// ဖြင့် စတင်ရပါမည်');
       return;
     }
 
@@ -217,20 +243,23 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
     setConnectError(null);
     setConnectSuccess(null);
 
-    let botName = cleanToken.includes(':') ? `@bot_${cleanToken.split(':')[0]}` : '@MyTelegramBot';
+    let botName = cleanToken.includes(':')
+      ? `@bot_${cleanToken.split(':')[0]}`
+      : channels.find((c) => c.type === 'TELEGRAM')?.accountName || '@MyTelegramBot';
     let botId = cleanToken.includes(':') ? cleanToken.split(':')[0] : 'bot_' + Date.now();
+    let returnedWebhookUrl = '';
 
     try {
       const res = await authFetch(`${getApiBaseUrl()}/api/v1/webhooks/connect/telegram`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          botToken: cleanToken,
+          ...(cleanToken ? { botToken: cleanToken } : {}),
           organizationId: orgId,
           assignAllAgents,
-          forwardWebhookUrl: integrationMode === 'WEBHOOK_RELAY' ? forwardWebhookUrl.trim() : undefined,
+          forwardWebhookUrl: integrationMode === 'WEBHOOK_RELAY' ? cleanForward : undefined,
           disableAutoReply: integrationMode === 'WEBHOOK_RELAY' ? disableAutoReply : false,
-          mode: integrationMode,
+          mode: integrationMode === 'WEBHOOK_RELAY' ? 'WEBHOOK_RELAY' : 'POLLING',
         }),
       });
 
@@ -238,6 +267,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
       if (data.success) {
         if (data.botUsername) botName = data.botUsername.startsWith('@') ? data.botUsername : `@${data.botUsername}`;
         if (data.botId) botId = data.botId;
+        if (data.webhookUrl) returnedWebhookUrl = data.webhookUrl;
       } else {
         setConnectError(data.error || 'Telegram Token ချိတ်ဆက်မှု မအောင်မြင်ပါ');
         setIsConnecting(false);
@@ -257,9 +287,10 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
           isActive: true,
           accountName: botName,
           pageId: `id_${botId}`,
-          webhookUrl: `${getApiBaseUrl()}/api/v1/webhooks/telegram/${botId}`,
-          forwardWebhookUrl: integrationMode === 'WEBHOOK_RELAY' ? forwardWebhookUrl.trim() : undefined,
-          mode: integrationMode,
+          webhookUrl: returnedWebhookUrl || `${getApiBaseUrl()}/api/v1/webhooks/telegram/${botId}`,
+          forwardWebhookUrl: integrationMode === 'WEBHOOK_RELAY' ? cleanForward : undefined,
+          disableAutoReply: integrationMode === 'WEBHOOK_RELAY' ? disableAutoReply : false,
+          mode: integrationMode === 'WEBHOOK_RELAY' ? 'WEBHOOK_RELAY' : 'POLLING',
         };
       }
       return c;
@@ -512,6 +543,19 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
                         Forwarding: <span className="font-bold underline">{channel.forwardWebhookUrl}</span>
                       </div>
                     )}
+                    {channel.mode === 'WEBHOOK_RELAY' && channel.webhookUrl && (
+                      <div className="flex items-center justify-between gap-2 text-[10px] text-emerald-900 bg-white/70 px-2 py-1 rounded border border-emerald-200/80">
+                        <span className="font-mono truncate">{channel.webhookUrl}</span>
+                        <button
+                          type="button"
+                          onClick={() => copyToClipboard(channel.webhookUrl, `${channel.name}_relay`)}
+                          className="text-emerald-700 hover:text-emerald-900 font-bold shrink-0 flex items-center gap-1"
+                        >
+                          {copiedKey === `${channel.name}_relay` ? <Check size={11} /> : <Copy size={11} />}
+                          <span>{copiedKey === `${channel.name}_relay` ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    )}
                     <p className="text-[11px] text-emerald-700 leading-relaxed">
                       {channel.mode === 'WEBHOOK_RELAY'
                         ? 'Customer စာတိုများကို ChateChat Inbox ထဲ စာရင်းသွင်းသလို သင့် Python/AI Bot ဆီသို့လည်း မပျက်မကွက် ချက်ချင်း လက်ဆင့်ကမ်းပေးနေပါသည်။'
@@ -565,7 +609,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
                       <button
                         onClick={() => {
                           setSocialError(null);
-                          if (channel.type === 'TELEGRAM') setIsTelegramModalOpen(true);
+                          if (channel.type === 'TELEGRAM') openTelegramModal(channel);
                           if (channel.type === 'MESSENGER') setIsFacebookModalOpen(true);
                           if (channel.type === 'VIBER' || channel.type === 'TIKTOK') {
                             setSocialModalChannel(channel.type);
@@ -580,7 +624,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
                     <button
                       onClick={() => {
                         setSocialError(null);
-                        if (channel.type === 'TELEGRAM') setIsTelegramModalOpen(true);
+                        if (channel.type === 'TELEGRAM') openTelegramModal(channel);
                         if (channel.type === 'MESSENGER') setIsFacebookModalOpen(true);
                         if (channel.type === 'VIBER' || channel.type === 'TIKTOK') {
                           setSocialModalChannel(channel.type);
@@ -720,7 +764,11 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
                   type="text"
                   value={telegramToken}
                   onChange={(e) => setTelegramToken(e.target.value)}
-                  placeholder="1234567890:ABCdefGhIJKlmNoPQRstuVWXyz123456789"
+                  placeholder={
+                    isTelegramAlreadyActive
+                      ? 'လက်ရှိချိတ်ဆက်ထားသော Bot Token ကို ဆက်သုံးမည် (ပြောင်းလဲလိုမှသာ အသစ်ထည့်ပါ)'
+                      : '1234567890:ABCdefGhIJKlmNoPQRstuVWXyz123456789'
+                  }
                   className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs text-slate-900 focus:outline-none focus:border-blue-500 focus:bg-white transition-all shadow-inner"
                 />
               </div>
@@ -842,7 +890,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({ quotaDetails, lang, 
                 </button>
                 <button
                   type="button"
-                  disabled={isConnecting || !telegramToken.trim()}
+                  disabled={isConnecting || (!telegramToken.trim() && !isTelegramAlreadyActive)}
                   onClick={handleConnectTelegram}
                   className="px-4 sm:px-6 py-2 rounded-xl text-xs font-bold bg-[#10b981] hover:bg-[#059669] text-white shadow-md shadow-emerald-500/20 transition-all disabled:opacity-50 flex items-center gap-1.5"
                 >

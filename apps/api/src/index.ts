@@ -27,6 +27,7 @@ import { getAdminPortalHtml } from './modules/admin/admin-view';
 import { SOCKET_EVENTS } from '@chatechat/shared-types';
 import { OutboundService } from './modules/chat/outbound.service';
 import { telegramPollingService } from './modules/webhooks/telegram-polling.service';
+import { extractTelegramChatId } from './modules/chat/chat-repository.service';
 import { AuthTokenPayload, resolveAuthorizedOrgId, verifyAuthToken } from './modules/auth/jwt.service';
 import { PersistentStore } from './modules/common/persistent-store.service';
 
@@ -355,7 +356,7 @@ io.on('connection', (socket) => {
       isTyping: isTyping !== false,
     });
     if (isTyping !== false && conversationId.startsWith('conv_tg_')) {
-      const chatId = conversationId.replace('conv_tg_', '');
+      const chatId = extractTelegramChatId(conversationId);
       telegramPollingService.sendTypingAction(chatId, authUser.organizationId).catch(() => {});
     }
   });
@@ -391,7 +392,7 @@ io.on('connection', (socket) => {
       const verifiedName = authUser.name || 'Agent';
 
       if (data.conversationId.startsWith('conv_tg_')) {
-        const chatId = data.conversationId.replace('conv_tg_', '');
+        const chatId = extractTelegramChatId(data.conversationId);
         await telegramPollingService.sendMessage(
           chatId,
           data.content,
