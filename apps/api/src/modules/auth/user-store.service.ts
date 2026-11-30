@@ -72,213 +72,23 @@ export function sanitizeUser(user: StoredUser): Omit<StoredUser, 'passwordHash'>
 
 const BASELINE_DEFAULT_UPDATED_AT = '2026-01-01T00:00:00.000Z';
 const ROOT_BOOTSTRAP_PASS = process.env.ADMIN_BOOTSTRAP_PASSWORD || 'Admin!123';
-const DEFAULT_SEED_PASS = process.env.DEFAULT_SEED_PASSWORD || 'Agent!123';
 
 const DEFAULT_USERS: StoredUser[] = [
-  // ================= SYSTEM USERS (Platform Core Team) =================
   {
     id: 'user_michael_1',
-    name: 'Michael (Founder & CEO)',
+    name: 'Michael',
     email: 'michael@chatechat.com',
     phone: '09798888123',
     passwordHash: hashPassword(ROOT_BOOTSTRAP_PASS),
     userType: 'SYSTEM',
+    organizationId: 'org_royal',
+    shopName: 'ChateChat HQ',
     role: 'SUPER_ADMIN',
     status: 'ONLINE',
     maxConcurrentChats: 20,
-    channels: ['MESSENGER', 'TELEGRAM', 'VIBER'],
+    channels: ['MESSENGER', 'TELEGRAM', 'VIBER', 'TIKTOK'],
     telegramUsername: '@michael_ceo',
     createdAt: new Date('2026-01-01').toISOString(),
-    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
-  },
-  {
-    id: 'user_admin_root',
-    name: 'Admin (System Administrator)',
-    email: 'admin@chatechat.com',
-    phone: '09798888124',
-    passwordHash: hashPassword(ROOT_BOOTSTRAP_PASS),
-    userType: 'SYSTEM',
-    role: 'ADMIN',
-    status: 'ONLINE',
-    maxConcurrentChats: 20,
-    channels: ['MESSENGER', 'TELEGRAM'],
-    telegramUsername: '@chatechat_admin',
-    createdAt: new Date('2026-01-01').toISOString(),
-    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
-  },
-  {
-    id: 'user_susu_2',
-    name: 'Daw Su Su Win (Finance Lead)',
-    email: 'susuwin@chatechat.com',
-    phone: '09987654321',
-    passwordHash: hashPassword('Agent!123'),
-    userType: 'SYSTEM',
-    role: 'ADMIN',
-    status: 'ONLINE',
-    maxConcurrentChats: 10,
-    channels: ['KBZPAY', 'WAVEPAY', 'AYAPAY'],
-    createdAt: new Date('2026-01-15').toISOString(),
-    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
-  },
-  {
-    id: 'user_agent_kyaw',
-    name: 'Ko Kyaw Kyaw (Senior Support Agent)',
-    email: 'kyawkyaw@chatechat.com',
-    phone: '09450001122',
-    passwordHash: hashPassword('Agent!123'),
-    userType: 'SYSTEM',
-    role: 'AGENT',
-    status: 'ONLINE',
-    maxConcurrentChats: 10,
-    channels: ['MESSENGER', 'TELEGRAM'],
-    createdAt: new Date('2026-02-01').toISOString(),
-    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
-  },
-  {
-    id: 'user_agent_thiri',
-    name: 'Ma Thiri (Customer Service)',
-    email: 'thiri@chatechat.com',
-    phone: '09250003344',
-    passwordHash: hashPassword('Agent!123'),
-    userType: 'SYSTEM',
-    role: 'AGENT',
-    status: 'BUSY',
-    maxConcurrentChats: 10,
-    channels: ['VIBER', 'TELEGRAM'],
-    createdAt: new Date('2026-02-10').toISOString(),
-    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
-  },
-
-  // ================= APP USERS (Shop / Tenant Accounts) =================
-  {
-    id: 'user_mexes',
-    name: 'mexes',
-    email: 'mexes@chatechat.com',
-    phone: '09798888999',
-    passwordHash: hashPassword('Agent!123'),
-    userType: 'APP',
-    shopName: 'Mexes Official Shop',
-    organizationId: 'org_mexes',
-    role: 'SHOP_OWNER',
-    status: 'ONLINE',
-    maxConcurrentChats: 10,
-    channels: ['TELEGRAM'],
-    telegramUsername: '@mexes_bot',
-    createdAt: new Date('2026-02-15').toISOString(),
-    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
-  },
-  {
-    id: 'user_agent_yoon',
-    name: 'Yoon (Shop Owner)',
-    email: 'yoon@chatechat.com',
-    phone: '09792223344',
-    passwordHash: hashPassword('Agent!123'),
-    userType: 'APP',
-    shopName: "Yoon's Fashion Shop",
-    organizationId: 'org_yoon',
-    role: 'SHOP_OWNER',
-    status: 'ONLINE',
-    maxConcurrentChats: 10,
-    channels: ['TELEGRAM', 'VIBER'],
-    createdAt: new Date('2026-03-01').toISOString(),
-    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
-  },
-  {
-    id: 'user_yoon_helper_1',
-    name: 'Ma Moe (Yoon Helper)',
-    email: 'moe@yoonshop.com',
-    phone: '09792223301',
-    passwordHash: hashPassword('Agent!123'),
-    userType: 'APP',
-    shopName: "Yoon's Fashion Shop",
-    organizationId: 'org_yoon',
-    role: 'HELPER',
-    status: 'ONLINE',
-    maxConcurrentChats: 10,
-    channels: ['MESSENGER'],
-    createdAt: new Date('2026-03-01').toISOString(),
-    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
-  },
-  {
-    id: 'user_agent_saung',
-    name: 'Saung (Shop Owner)',
-    email: 'saung@chatechat.com',
-    phone: '09791112233',
-    passwordHash: hashPassword('Agent!123'),
-    userType: 'APP',
-    shopName: "Saung's Official Shop",
-    organizationId: 'org_saung',
-    role: 'SHOP_OWNER',
-    status: 'ONLINE',
-    maxConcurrentChats: 10,
-    channels: ['MESSENGER', 'TELEGRAM'],
-    createdAt: new Date('2026-03-01').toISOString(),
-    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
-  },
-  {
-    id: 'user_saung_helper_1',
-    name: 'Nilar (Saung Helper)',
-    email: 'nilar@saungshop.com',
-    phone: '09791112201',
-    passwordHash: hashPassword('Agent!123'),
-    userType: 'APP',
-    shopName: "Saung's Official Shop",
-    organizationId: 'org_saung',
-    role: 'HELPER',
-    status: 'ONLINE',
-    maxConcurrentChats: 10,
-    channels: ['TELEGRAM'],
-    createdAt: new Date('2026-03-01').toISOString(),
-    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
-  },
-  {
-    id: 'user_1794981705178_434',
-    name: 'lynn',
-    email: 'lynn@gmail.com',
-    phone: '09970228234',
-    passwordHash: hashPassword('Agent!123'),
-    userType: 'APP',
-    shopName: 'Mexes Official Shop',
-    organizationId: 'org_mexes',
-    role: 'HELPER',
-    status: 'ONLINE',
-    maxConcurrentChats: 10,
-    channels: ['MESSENGER', 'TELEGRAM'],
-    createdAt: new Date('2026-03-01').toISOString(),
-    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
-  },
-  {
-    id: 'user_nitoot',
-    name: 'nitoot',
-    email: 'nitoot@chatechat.com',
-    phone: '09798888001',
-    passwordHash: hashPassword('Agent!123'),
-    userType: 'APP',
-    shopName: 'Nitoot Official Shop',
-    organizationId: 'org_nitoot',
-    role: 'SHOP_OWNER',
-    status: 'ONLINE',
-    maxConcurrentChats: 10,
-    channels: ['TELEGRAM'],
-    telegramUsername: '@nitoot_bot',
-    createdAt: new Date('2026-11-20').toISOString(),
-    updatedAt: BASELINE_DEFAULT_UPDATED_AT,
-  },
-  {
-    id: 'user_toon',
-    name: 'toon',
-    email: 'toon@chatechat.com',
-    phone: '09798888002',
-    passwordHash: hashPassword('Agent!123'),
-    userType: 'APP',
-    shopName: 'Toon Official Shop',
-    organizationId: 'org_toon',
-    role: 'SHOP_OWNER',
-    status: 'ONLINE',
-    maxConcurrentChats: 10,
-    channels: ['TELEGRAM'],
-    telegramUsername: '@toon_bot',
-    createdAt: new Date('2026-11-20').toISOString(),
     updatedAt: BASELINE_DEFAULT_UPDATED_AT,
   },
 ];
@@ -294,61 +104,32 @@ class UserStoreService {
 
   private normalizeUser(u: StoredUser): StoredUser {
     const email = (u.email || '').toLowerCase();
-    const name = (u.name || '').toLowerCase();
-
-    // STRICT SYSTEM USER CHECK: ONLY Michael, Admin root, Daw Su Su Win, Ko Kyaw Kyaw, Ma Thiri are System users
-    const isSystemUser =
-      email === 'michael@chatechat.com' ||
-      email === 'admin@chatechat.com' ||
-      email === 'susuwin@chatechat.com' ||
-      email === 'kyawkyaw@chatechat.com' ||
-      email === 'thiri@chatechat.com' ||
-      name.includes('founder & ceo') ||
-      name.includes('system administrator') ||
-      name.includes('finance lead');
+    const isRootSuperAdmin = u.id === 'user_michael_1' || email === 'michael@chatechat.com';
+    const isSystemUser = isRootSuperAdmin || u.userType === 'SYSTEM';
 
     if (isSystemUser) {
       u.userType = 'SYSTEM';
-      if (email.includes('michael') || name.includes('ceo')) {
+      if (isRootSuperAdmin) {
         u.role = 'SUPER_ADMIN';
-      } else if (email.includes('admin') || email.includes('susuwin')) {
-        u.role = 'ADMIN';
+        u.organizationId = u.organizationId || 'org_royal';
+        u.shopName = u.shopName || 'ChateChat HQ';
       } else {
-        u.role = 'AGENT';
+        const upperRole = (u.role || 'ADMIN').toUpperCase();
+        u.role = ['SUPER_ADMIN', 'ADMIN', 'AGENT'].includes(upperRole) ? upperRole : 'ADMIN';
       }
       return u;
     }
 
-    // ALL OTHER USERS ARE APP USERS (Shops & Merchants)
     u.userType = 'APP';
-
-    if (email === 'yoon@chatechat.com' || (email.includes('yoon') && !email.includes('helper') && !name.includes('helper'))) {
-      u.role = 'SHOP_OWNER';
-      u.shopName = u.shopName || "Yoon's Fashion Shop";
-      u.organizationId = u.organizationId || 'org_yoon';
-    } else if (email === 'saung@chatechat.com' || (email.includes('saung') && !email.includes('helper') && !name.includes('helper'))) {
-      u.role = 'SHOP_OWNER';
-      u.shopName = u.shopName || "Saung's Official Shop";
-      u.organizationId = u.organizationId || 'org_saung';
-    } else if (email === 'mexes@chatechat.com' || (email.includes('mexes') && !email.includes('helper') && !name.includes('helper'))) {
-      u.role = 'SHOP_OWNER';
-      u.shopName = u.shopName || 'Mexes Official Shop';
-      u.organizationId = u.organizationId || 'org_mexes';
-    } else if (email.includes('lynn')) {
-      u.role = 'HELPER';
-      u.shopName = u.shopName || 'Mexes Official Shop';
-      u.organizationId = u.organizationId || 'org_mexes';
-    } else if (name.includes('helper') || email.includes('helper') || u.role === 'HELPER') {
-      u.role = 'HELPER';
-    } else if (name.includes('assistant') || email.includes('assistant') || u.role === 'SHOP_ASSISTANT') {
-      u.role = 'SHOP_ASSISTANT';
+    const upperRole = (u.role || 'SHOP_OWNER').toUpperCase();
+    if (['SHOP_OWNER', 'SHOP_ASSISTANT', 'HELPER', 'OWNER', 'AGENT', 'USER'].includes(upperRole)) {
+      u.role = upperRole === 'OWNER' ? 'SHOP_OWNER' : upperRole === 'AGENT' ? 'HELPER' : upperRole;
     } else {
-      // Default signup is a SHOP_OWNER
       u.role = 'SHOP_OWNER';
-      u.shopName = u.shopName || `${u.name}'s Shop`;
-      u.organizationId = u.organizationId || `org_${u.name.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
     }
-
+    const cleanName = (u.name || 'shop').trim();
+    u.shopName = u.shopName || `${cleanName}'s Shop`;
+    u.organizationId = u.organizationId || `org_${cleanName.toLowerCase().replace(/[^a-z0-9]/g, '_') || 'shop'}`;
     return u;
   }
 
@@ -363,11 +144,8 @@ class UserStoreService {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed) && parsed.length > 0) {
           this.users = parsed.map((u) => this.normalizeUser(u));
-          // Ensure default users exist if file was partial
-          for (const def of DEFAULT_USERS) {
-            if (!this.users.some((u) => u.email.toLowerCase() === def.email.toLowerCase() || u.name.toLowerCase() === def.name.toLowerCase())) {
-              this.users.push(def);
-            }
+          if (!this.users.some((u) => u.role === 'SUPER_ADMIN')) {
+            this.users.unshift(DEFAULT_USERS[0]);
           }
           this.saveToFile(false);
         } else {
@@ -379,7 +157,7 @@ class UserStoreService {
         this.saveToFile(false);
       }
     } catch (e) {
-      console.warn('⚠️ Could not read users.json, initializing with default users', e);
+      console.warn('⚠️ Could not read users.json, initializing with default Super Admin', e);
       this.users = [...DEFAULT_USERS];
       this.saveToFile(false);
     }
@@ -392,31 +170,15 @@ class UserStoreService {
     try {
       const dbUsers = await PersistentStore.get<StoredUser[]>('users');
       if (Array.isArray(dbUsers) && dbUsers.length > 0) {
-        let hasChanges = false;
-        for (const remoteUser of dbUsers) {
-          const localIndex = this.users.findIndex(
-            (u) =>
-              u.id === remoteUser.id ||
-              u.email?.toLowerCase() === remoteUser.email?.toLowerCase() ||
-              u.name?.toLowerCase() === remoteUser.name?.toLowerCase()
-          );
-          if (localIndex === -1) {
-            this.users.push(this.normalizeUser(remoteUser));
-            hasChanges = true;
-          } else {
-            // Supabase is the authoritative persistent store across restarts/updates
-            const local = this.users[localIndex];
-            this.users[localIndex] = this.normalizeUser({ ...local, ...remoteUser });
-            hasChanges = true;
-          }
+        // Supabase is the authoritative single source of truth — replace in-memory list directly
+        this.users = dbUsers.map((u) => this.normalizeUser(u));
+        if (!this.users.some((u) => u.role === 'SUPER_ADMIN')) {
+          this.users.unshift(DEFAULT_USERS[0]);
         }
-        if (hasChanges) {
-          console.log(`🌐 [PERSISTENCE] Restored ${this.users.length} users with latest data from Supabase persistent store`);
-          this.saveToFile(false);
-        }
+        console.log(`🌐 [PERSISTENCE] Restored ${this.users.length} users from Supabase persistent store`);
+        this.saveToFile(false);
       }
       this.dbSynced = true;
-      // Upsert latest combined list back to Supabase persistent store in background if count changed
       if (this.users.length > 0 && (!Array.isArray(dbUsers) || dbUsers.length !== this.users.length)) {
         PersistentStore.set('users', this.users).catch(() => {});
       }
@@ -433,7 +195,7 @@ class UserStoreService {
       if (prisma && typeof prisma.organization?.upsert === 'function') {
         for (const u of this.users) {
           const orgId = u.organizationId || 'org_royal';
-          const orgName = u.shopName || (orgId === 'org_royal' ? 'Royal Fashion Myanmar' : `${u.name}'s Shop`);
+          const orgName = u.shopName || (orgId === 'org_royal' ? 'ChateChat HQ' : `${u.name}'s Shop`);
           const slug = orgId.replace(/^org_/, '').replace(/[^a-z0-9-]/g, '-');
 
           await prisma.organization.upsert({
