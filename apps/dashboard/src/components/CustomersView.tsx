@@ -20,7 +20,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedTag, setSelectedTag] = useState<string>('all');
-  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(customers[0] || null);
+  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
   const [newName, setNewName] = useState('');
   const [newPhone, setNewPhone] = useState('');
@@ -35,13 +35,12 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const [isBulkTagging, setIsBulkTagging] = useState(false);
 
   useEffect(() => {
-    if (!selectedCustomer && customers.length > 0) {
-      setSelectedCustomer(customers[0]);
-    } else if (selectedCustomer) {
-      const updatedMatch = customers.find((c) => c.id === selectedCustomer.id);
-      if (updatedMatch && updatedMatch !== selectedCustomer) {
-        setSelectedCustomer(updatedMatch);
-      }
+    if (!selectedCustomer) return;
+    const updatedMatch = customers.find((c) => c.id === selectedCustomer.id);
+    if (!updatedMatch) {
+      setSelectedCustomer(null);
+    } else if (updatedMatch !== selectedCustomer) {
+      setSelectedCustomer(updatedMatch);
     }
   }, [customers]);
 
@@ -85,7 +84,6 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       }
       if (json.data) {
         onCustomerCreated?.(json.data);
-        setSelectedCustomer(json.data);
       }
       setNewName('');
       setNewPhone('');
