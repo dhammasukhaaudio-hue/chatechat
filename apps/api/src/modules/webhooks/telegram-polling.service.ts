@@ -11,10 +11,28 @@ import {
   chatRepository,
   extractTelegramChatId,
 } from '../chat/chat-repository.service';
-import { MediaService } from '../media/media.service';
+import { MediaService, inferMessageTypeFromMime } from '../media/media.service';
 import { PushService } from '../push/push.service';
 import { GeminiService } from '../ai/gemini.service';
 import { RoutingService } from '../chat/routing.service';
+
+export function extractTelegramNumericMessageId(
+  externalMessageId?: string | null,
+  fallbackMsgId?: string
+): number | null {
+  const ext = String(externalMessageId || '').trim();
+  if (ext) {
+    const scopedMatch = ext.match(/:(\d+)$/);
+    if (scopedMatch) return Number(scopedMatch[1]);
+    if (/^\d+$/.test(ext)) return Number(ext);
+  }
+  const msgId = String(fallbackMsgId || '').trim();
+  if (msgId) {
+    const idMatch = msgId.match(/^(?:msg_agent|msg_tg|msg_media)_(?:.*_)?(\d+)$/);
+    if (idMatch) return Number(idMatch[1]);
+  }
+  return null;
+}
 
 export async function telegramFetch(url: string, options: any = {}): Promise<any> {
   const fetchOptions = { ...options };
@@ -1637,7 +1655,7 @@ ${webUrl}
     replyMarkup?: any,
     clientMessageId?: string,
     organizationId?: string
-  ): Promise<{ success: boolean; externalMessageId?: string; clientMessageId?: string; error?: string }> {
+  ): Promise<{ success: boolean; externalMessageId?: string; clientMessageId?: string; message?: any; error?: string }> {
     const cleanChatId = extractTelegramChatId(chatIdOrConvId);
     const resolved = organizationId
       ? { orgId: organizationId.trim(), botCfg: this.getBotConfigForOrg(organizationId) || this.config }
@@ -1785,6 +1803,7 @@ ${webUrl}
           success: true,
           externalMessageId: tgMsgIdStr,
           clientMessageId,
+          message: finalMsg,
         };
       }
 
@@ -1947,6 +1966,230 @@ ${webUrl}
     } catch (err: any) {
       return { success: false, error: err?.message || 'Failed to send media message' };
     }
+  }
+
+  public async editTelegramMessage(params: {
+    organizationId: string;
+    chatId: string;
+    telegramMessageId: number;
+    text: string;
+    isCaption?: boolean;
+  }): Promise<{ ok: boolean; error?: string }> {
+    const botCfg = this.getBotConfigForOrg(params.organizationId) || this.config;
+    if (!botCfg?.token) {
+      return { ok: false, error: 'Telegram bot not configured' };
+    }
+
+    const cleanChatId = extractTelegramChatId(params.chatId);
+    const method = params.isCaption ? 'editMessageCaption' : 'editMessageText';
+    const textField = params.isCaption ? 'caption' : 'text';
+    const baseBody: Record<string, any> = {
+      chat_id: cleanChatId,
+      message_id: params.telegramMessageId,
+      [textField]: params.text,
+      parse_mode: 'HTML',
+    };
+
+    try {
+      let data = await telegramFetch(`https://api.telegram.org/bot${botCfg.token}/${method}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: baseBody,
+      });
+
+      if (!data?.ok && (data?.description?.includes("can't parse entities") || data?.description?.includes('entity'))) {
+        data = await telegramFetch(`https://api.telegram.org/bot${botCfg.token}/${method}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            chat_id: cleanChatId,
+            message_id: params.telegramMessageId,
+            [textField]: params.text.replace(/<[^>]*>?/gm, ''),
+          },
+        });
+      }
+
+      if (data?.ok || /message is not modified/i.test(data?.description || '')) {
+        return { ok: true };
+      }
+      return { ok: false, error: data?.description || 'Telegram edit failed' };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Telegram edit failed' };
+    }
+  }
+
+  public async deleteTelegramMessage(params: {
+    organizationId: string;
+    chatId: string;
+    telegramMessageId: number;
+  }): Promise<{ ok: boolean; error?: string }> {
+    const botCfg = this.getBotConfigForOrg(params.organizationId) || this.config;
+    if (!botCfg?.token) {
+      return { ok: false, error: 'Telegram bot not configured' };
+    }
+
+    try {
+      const data = await telegramFetch(`https://api.telegram.org/bot${botCfg.token}/deleteMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: {
+          chat_id: extractTelegramChatId(params.chatId),
+          message_id: params.telegramMessageId,
+        },
+      });
+
+      if (data?.ok || /message to delete not found/i.test(data?.description || '')) {
+        return { ok: true };
+      }
+      return { ok: false, error: data?.description || 'Telegram delete failed' };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Telegram delete failed' };
+    }
+  }
+
+  public async forwardExistingMessage(params: {
+    organizationId: string;
+    targetConvId: string;
+    sourceChatId?: string;
+    sourceMessage: {
+      id?: string;
+      type: string;
+      content: string;
+      mediaUrl?: string | null;
+      externalMessageId?: string | null;
+    };
+    agentName: string;
+  }): Promise<{ success: boolean; message?: any; error?: string }> {
+    const botCfg = this.getBotConfigForOrg(params.organizationId) || this.config;
+    if (!botCfg?.token) {
+      return { success: false, error: 'Telegram Bot is not connected or active' };
+    }
+
+    const targetChatId = extractTelegramChatId(params.targetConvId);
+    const targetOrgRaw = (params.organizationId || botCfg.organizationId || 'org_royal').trim();
+    const targetOrg = targetOrgRaw.toLowerCase();
+    const botScope = botCfg.botId || targetOrg.replace(/[^a-z0-9]/g, '');
+    const msgType = (params.sourceMessage.type || 'TEXT').toUpperCase();
+
+    if (params.sourceMessage.mediaUrl && msgType !== 'TEXT') {
+      const sourceTgMsgId = extractTelegramNumericMessageId(
+        params.sourceMessage.externalMessageId,
+        params.sourceMessage.id
+      );
+
+      if (params.sourceChatId && sourceTgMsgId) {
+        try {
+          const copyRes = await telegramFetch(`https://api.telegram.org/bot${botCfg.token}/copyMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: {
+              chat_id: targetChatId,
+              from_chat_id: extractTelegramChatId(params.sourceChatId),
+              message_id: sourceTgMsgId,
+            },
+          });
+
+          if (copyRes?.ok && copyRes?.result?.message_id) {
+            const tgMsgIdStr = copyRes.result.message_id.toString();
+            const nowIso = new Date().toISOString();
+            const outId = `msg_agent_${botScope}_${targetChatId}_${tgMsgIdStr}`;
+            const externalMessageId = `${botScope}:${targetChatId}:${tgMsgIdStr}`;
+            const displayContent = params.sourceMessage.content || '📎 Forwarded media';
+            const agentMsg = {
+              id: outId,
+              conversationId: params.targetConvId,
+              senderType: 'AGENT' as const,
+              senderName: params.agentName,
+              type: msgType,
+              content: displayContent,
+              mediaUrl: params.sourceMessage.mediaUrl,
+              isInternal: false,
+              externalMessageId,
+              createdAt: nowIso,
+            };
+
+            const persisted = await this.persistTelegramMessage(
+              params.targetConvId,
+              {
+                id: params.targetConvId,
+                organizationId: targetOrgRaw,
+                externalThreadId: targetChatId,
+                lastMessageSnippet: displayContent,
+                lastMessageAt: nowIso,
+                unreadCount: 0,
+                handoverStatus: 'TRANSFERRED_TO_AGENT',
+                assignedAgentName: params.agentName,
+                lastAgentMessageAt: nowIso,
+              },
+              agentMsg,
+              botCfg,
+              { unreadCount: 0 }
+            );
+
+            const finalConvId = persisted?.conversation?.id || params.targetConvId;
+            const finalMsg = persisted?.message || agentMsg;
+
+            if (this.io) {
+              this.io.to(`org:${targetOrg}`).emit('chat:outgoing_message', {
+                conversation: {
+                  id: finalConvId,
+                  organizationId: targetOrg,
+                  lastMessageSnippet: displayContent,
+                  lastMessageAt: nowIso,
+                  handoverStatus: 'TRANSFERRED_TO_AGENT',
+                },
+                message: finalMsg,
+                conversationId: finalConvId,
+              });
+            }
+
+            return { success: true, message: finalMsg };
+          }
+        } catch {}
+      }
+
+      // Fallback: resolve cached media bytes from MediaService
+      let asset: any = null;
+      const mediaFileMatch = params.sourceMessage.mediaUrl.match(/\/api\/v1\/media\/file\/([^/?]+)/);
+      if (mediaFileMatch?.[1]) {
+        asset = await MediaService.getById(decodeURIComponent(mediaFileMatch[1])).catch(() => null);
+      } else {
+        const tgFileMatch = params.sourceMessage.mediaUrl.match(/\/api\/v1\/media\/telegram\/[^/]+\/([^/?]+)/);
+        if (tgFileMatch?.[1]) {
+          asset = await MediaService.getByTelegramFileId(decodeURIComponent(tgFileMatch[1])).catch(() => null);
+        }
+      }
+
+      if (asset) {
+        const bytes = await MediaService.downloadAssetBytes(asset).catch(() => null);
+        if (bytes) {
+          return this.sendMediaMessage(
+            params.targetConvId,
+            {
+              mediaId: asset.id,
+              messageType: inferMessageTypeFromMime(asset.mimeType),
+              filename: asset.filename,
+              mimeType: asset.mimeType,
+              buffer: bytes,
+              caption: params.sourceMessage.content,
+            },
+            params.agentName,
+            undefined,
+            params.organizationId
+          );
+        }
+      }
+    }
+
+    const fallbackText = params.sourceMessage.content || '📎 Forwarded media';
+    return this.sendMessage(
+      params.targetConvId,
+      fallbackText,
+      params.agentName,
+      undefined,
+      undefined,
+      params.organizationId
+    );
   }
 
   private typingThrottle = new Map<string, number>();

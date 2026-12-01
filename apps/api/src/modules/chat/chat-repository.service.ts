@@ -786,6 +786,7 @@ class ChatRepositoryService {
     const chronological = [...pageRows].reverse().map((m: any) => ({
       ...m,
       clientMessageId: m.metadata?.clientMessageId || undefined,
+      editedAt: m.metadata?.editedAt || null,
       mediaUrl: conv ? sanitizeLegacyMediaUrl(m.mediaUrl, conv.organizationId) : m.mediaUrl,
     }));
 
@@ -819,6 +820,7 @@ class ChatRepositoryService {
       const chronological = [...(c.messages || [])].reverse().map((m: any) => ({
         ...m,
         clientMessageId: m.metadata?.clientMessageId || undefined,
+        editedAt: m.metadata?.editedAt || null,
         mediaUrl: sanitizeLegacyMediaUrl(m.mediaUrl, c.organizationId),
       }));
       const { messages: _omitted, ...convObj } = c;
@@ -864,6 +866,36 @@ class ChatRepositoryService {
         },
       })
       .catch(() => {});
+  }
+
+  public async refreshConversationLastMessage(
+    conversationId: string
+  ): Promise<{ lastMessageSnippet: string; lastMessageAt: string | null }> {
+    const latest = await prisma.message
+      .findFirst({
+        where: { conversationId },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: { content: true, createdAt: true },
+      })
+      .catch(() => null);
+
+    const lastMessageSnippet = latest?.content || '';
+    const lastMessageAt = latest?.createdAt ? latest.createdAt : null;
+
+    await prisma.conversation
+      .update({
+        where: { id: conversationId },
+        data: {
+          lastMessageSnippet,
+          ...(lastMessageAt ? { lastMessageAt } : {}),
+        },
+      })
+      .catch(() => {});
+
+    return {
+      lastMessageSnippet,
+      lastMessageAt: lastMessageAt ? lastMessageAt.toISOString() : null,
+    };
   }
 
   public async deleteConversation(targetId: string, organizationId?: string) {

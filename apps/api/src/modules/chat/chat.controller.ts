@@ -5,7 +5,7 @@ import { SubscriptionQuotaService } from '../subscriptions/quota.service';
 import { SOCKET_EVENTS } from '@chatechat/shared-types';
 import { AuthTokenPayload, isSystemAdmin, requireAuth, resolveAuthorizedOrgId } from '../auth/jwt.service';
 import { chatRepository } from './chat-repository.service';
-import { telegramPollingService } from '../webhooks/telegram-polling.service';
+import { extractTelegramNumericMessageId, telegramPollingService } from '../webhooks/telegram-polling.service';
 import { RoutingService } from './routing.service';
 import { AnalyticsService } from './analytics.service';
 
@@ -166,6 +166,265 @@ chatRouter.post('/conversations/:id/messages', async (req: Request, res: Respons
     );
 
     return res.json({ success: true, data: saved });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * 3b. PATCH /api/v1/chat/conversations/:id/messages/:messageId (Edit sent agent/bot/note message)
+ */
+chatRouter.patch('/conversations/:id/messages/:messageId', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { id, messageId } = req.params;
+  const cleanContent = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+
+  if (!cleanContent) {
+    return res.status(400).json({ success: false, error: 'ပြင်ဆင်မည့် စာသား ထည့်သွင်းရန် လိုအပ်ပါသည်' });
+  }
+
+  const access = await assertConvOrgAccess(id, authUser);
+  if (!access.allowed) {
+    return res.status(403).json({ success: false, error: 'Forbidden conversation access' });
+  }
+
+  try {
+    const existing = await prisma.message.findFirst({
+      where: { id: messageId, conversationId: id },
+      include: { conversation: true },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'မက်ဆေ့ခ်ျ ရှာမတွေ့ပါ' });
+    }
+
+    if (existing.senderType === 'CUSTOMER' || existing.senderType === 'SYSTEM') {
+      return res.status(400).json({
+        success: false,
+        error: 'Customer ၏ မက်ဆေ့ခ်ျကို ပြင်ဆင်၍ မရပါ',
+      });
+    }
+
+    let telegramSynced = false;
+    let telegramWarning: string | undefined;
+
+    if (!existing.isInternal && existing.conversation?.channelType === 'TELEGRAM') {
+      const tgMsgId = extractTelegramNumericMessageId(existing.externalMessageId, existing.id);
+      if (tgMsgId) {
+        const tgRes = await telegramPollingService.editTelegramMessage({
+          organizationId: existing.conversation.organizationId,
+          chatId: existing.conversation.externalThreadId || id,
+          telegramMessageId: tgMsgId,
+          text: cleanContent,
+          isCaption: existing.type !== 'TEXT',
+        });
+        telegramSynced = tgRes.ok;
+        if (!tgRes.ok) {
+          telegramWarning = tgRes.error;
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const prevMeta =
+      existing.metadata && typeof existing.metadata === 'object' && !Array.isArray(existing.metadata)
+        ? (existing.metadata as Record<string, any>)
+        : {};
+
+    const updated = await prisma.message.update({
+      where: { id: existing.id },
+      data: {
+        content: cleanContent,
+        metadata: {
+          ...prevMeta,
+          editedAt: nowIso,
+          editedBy: authUser.name || authUser.email,
+        },
+      },
+    });
+
+    const formattedUpdated = {
+      ...updated,
+      clientMessageId: prevMeta.clientMessageId || undefined,
+      editedAt: nowIso,
+    };
+
+    const { lastMessageSnippet, lastMessageAt } = await chatRepository.refreshConversationLastMessage(id);
+    const socketEmitter = (req as any).socketEmitter;
+    const targetOrg = (existing.conversation?.organizationId || authUser.organizationId).toLowerCase().trim();
+    if (socketEmitter) {
+      socketEmitter(SOCKET_EVENTS.MESSAGE_UPDATED, `org:${targetOrg}`, {
+        conversationId: id,
+        message: formattedUpdated,
+        lastMessageSnippet,
+        lastMessageAt,
+      });
+    }
+
+    return res.json({
+      success: true,
+      data: formattedUpdated,
+      lastMessageSnippet,
+      lastMessageAt,
+      telegramSynced,
+      telegramWarning,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * 3c. DELETE /api/v1/chat/conversations/:id/messages/:messageId
+ */
+chatRouter.delete('/conversations/:id/messages/:messageId', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { id, messageId } = req.params;
+
+  const access = await assertConvOrgAccess(id, authUser);
+  if (!access.allowed) {
+    return res.status(403).json({ success: false, error: 'Forbidden conversation access' });
+  }
+
+  try {
+    const existing = await prisma.message.findFirst({
+      where: { id: messageId, conversationId: id },
+      include: { conversation: true },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'မက်ဆေ့ခ်ျ ရှာမတွေ့ပါ' });
+    }
+
+    let telegramSynced = false;
+    let telegramWarning: string | undefined;
+
+    if (!existing.isInternal && existing.conversation?.channelType === 'TELEGRAM') {
+      const tgMsgId = extractTelegramNumericMessageId(existing.externalMessageId, existing.id);
+      if (tgMsgId) {
+        const tgRes = await telegramPollingService.deleteTelegramMessage({
+          organizationId: existing.conversation.organizationId,
+          chatId: existing.conversation.externalThreadId || id,
+          telegramMessageId: tgMsgId,
+        });
+        telegramSynced = tgRes.ok;
+        if (!tgRes.ok) {
+          telegramWarning = tgRes.error;
+        }
+      }
+    }
+
+    await prisma.message.delete({ where: { id: existing.id } });
+    const { lastMessageSnippet, lastMessageAt } = await chatRepository.refreshConversationLastMessage(id);
+
+    const socketEmitter = (req as any).socketEmitter;
+    const targetOrg = (existing.conversation?.organizationId || authUser.organizationId).toLowerCase().trim();
+    if (socketEmitter) {
+      socketEmitter(SOCKET_EVENTS.MESSAGE_DELETED, `org:${targetOrg}`, {
+        conversationId: id,
+        messageId: existing.id,
+        lastMessageSnippet,
+        lastMessageAt,
+      });
+    }
+
+    return res.json({
+      success: true,
+      id: existing.id,
+      conversationId: id,
+      lastMessageSnippet,
+      lastMessageAt,
+      telegramSynced,
+      telegramWarning,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * 3d. POST /api/v1/chat/conversations/:id/messages/:messageId/forward
+ */
+chatRouter.post('/conversations/:id/messages/:messageId/forward', async (req: Request, res: Response) => {
+  const authUser = (req as any).authUser as AuthTokenPayload;
+  const { id, messageId } = req.params;
+  const targetConversationId = typeof req.body?.targetConversationId === 'string' ? req.body.targetConversationId.trim() : '';
+
+  if (!targetConversationId) {
+    return res.status(400).json({ success: false, error: 'ဆင့်ပို့မည့် စကားဝိုင်း (targetConversationId) ရွေးချယ်ပါ' });
+  }
+
+  const [srcAccess, dstAccess] = await Promise.all([
+    assertConvOrgAccess(id, authUser),
+    assertConvOrgAccess(targetConversationId, authUser),
+  ]);
+  if (!srcAccess.allowed || !dstAccess.allowed) {
+    return res.status(403).json({ success: false, error: 'Forbidden conversation access' });
+  }
+
+  try {
+    const [sourceMsg, targetConv] = await Promise.all([
+      prisma.message.findFirst({
+        where: { id: messageId, conversationId: id },
+        include: { conversation: true },
+      }),
+      prisma.conversation.findUnique({ where: { id: targetConversationId } }),
+    ]);
+
+    if (!sourceMsg) {
+      return res.status(404).json({ success: false, error: 'ဆင့်ပို့မည့် မက်ဆေ့ခ်ျ ရှာမတွေ့ပါ' });
+    }
+    if (!targetConv) {
+      return res.status(404).json({ success: false, error: 'လက်ခံမည့် စကားဝိုင်း ရှာမတွေ့ပါ' });
+    }
+
+    if (sourceMsg.isInternal) {
+      return res.status(400).json({
+        success: false,
+        error: 'အတွင်းမှတ်ချက်ကို ဝယ်သူထံ ဆင့်ပို့၍ မရပါ',
+      });
+    }
+
+    if (targetConv.channelType === 'TELEGRAM' || targetConv.id.startsWith('conv_tg_')) {
+      const fwdRes = await telegramPollingService.forwardExistingMessage({
+        organizationId: targetConv.organizationId,
+        targetConvId: targetConv.id,
+        sourceChatId:
+          sourceMsg.conversation?.channelType === 'TELEGRAM'
+            ? sourceMsg.conversation.externalThreadId || id
+            : undefined,
+        sourceMessage: sourceMsg,
+        agentName: authUser.name || 'Customer Support',
+      });
+
+      if (!fwdRes.success) {
+        return res.status(502).json({
+          success: false,
+          error: fwdRes.error || 'Telegram သို့ ဆင့်ပို့မှု မအောင်မြင်ပါ',
+        });
+      }
+
+      return res.json({
+        success: true,
+        data: fwdRes.message,
+        targetConversationId: targetConv.id,
+      });
+    }
+
+    const saved = await OutboundService.dispatchOutboundMessage(
+      targetConv.id,
+      { type: 'AGENT', id: authUser.userId, name: authUser.name || 'Customer Support' },
+      sourceMsg.content,
+      sourceMsg.type === 'NOTE' ? 'TEXT' : sourceMsg.type,
+      sourceMsg.mediaUrl || undefined,
+      (req as any).socketEmitter
+    );
+
+    return res.json({
+      success: true,
+      data: saved,
+      targetConversationId: targetConv.id,
+    });
   } catch (error: any) {
     return res.status(500).json({ success: false, error: error.message });
   }

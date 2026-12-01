@@ -24,20 +24,29 @@ import {
   ZoomIn,
   ChevronUp,
   Loader2,
+  Pencil,
+  Forward,
+  MoreHorizontal,
+  Search,
 } from 'lucide-react';
 import { ChateChatLogo } from './ChateChatLogo';
 import { appendMediaToken } from '../lib/auth-fetch';
 
 interface ChatAreaProps {
   conversation: Conversation | null;
+  conversations?: Conversation[];
   messages: Message[];
   cannedResponses: CannedResponse[];
   onSendMessage: (content: string, isInternal: boolean) => void;
   onSendMedia?: (file: File, caption?: string) => Promise<void>;
+  onEditMessage?: (messageId: string, newContent: string) => Promise<void>;
+  onDeleteMessage?: (messageId: string) => Promise<void>;
+  onForwardMessage?: (messageId: string, targetConversationId: string) => Promise<void>;
   onAssignToMe: () => void;
   onResolve: () => void;
   onBack?: () => void;
   onToggleProfile?: () => void;
+  onRegisterOverlayClose?: (closer: (() => boolean) | null) => void;
   hasMoreMessages?: boolean;
   isLoadingOlder?: boolean;
   onLoadOlderMessages?: () => void;
@@ -92,14 +101,19 @@ const renderFormattedContent = (content: any, isCustomer: boolean, isBot: boolea
 
 export const ChatArea: React.FC<ChatAreaProps> = ({
   conversation,
+  conversations = [],
   messages,
   cannedResponses,
   onSendMessage,
   onSendMedia,
+  onEditMessage,
+  onDeleteMessage,
+  onForwardMessage,
   onAssignToMe,
   onResolve,
   onBack,
   onToggleProfile,
+  onRegisterOverlayClose,
   hasMoreMessages,
   isLoadingOlder,
   onLoadOlderMessages,
@@ -121,6 +135,22 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const typingIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTypingEmitRef = useRef<number>(0);
 
+  // Message Long-Press / Context Menu, Edit, Forward & Delete States
+  const [actionMenuMsg, setActionMenuMsg] = useState<Message | null>(null);
+  const [confirmDeleteMsg, setConfirmDeleteMsg] = useState(false);
+  const [isDeletingMsg, setIsDeletingMsg] = useState(false);
+  const [actionMenuError, setActionMenuError] = useState<string | null>(null);
+  const [editingMsg, setEditingMsg] = useState<Message | null>(null);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [forwardMsg, setForwardMsg] = useState<Message | null>(null);
+  const [forwardSearch, setForwardSearch] = useState('');
+  const [forwardingConvId, setForwardingConvId] = useState<string | null>(null);
+  const [forwardError, setForwardError] = useState<string | null>(null);
+
+  const msgLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const msgTouchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+
   // Voice Recorder States
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -133,6 +163,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const prevConvIdRef = useRef<string | null>(null);
+  const prevMsgCountRef = useRef<number>(0);
 
   const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
     messagesEndRef.current?.scrollIntoView({ behavior });
@@ -142,13 +173,160 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     const convChanged = prevConvIdRef.current !== (conversation?.id || null);
     prevConvIdRef.current = conversation?.id || null;
     if (convChanged) {
+      prevMsgCountRef.current = messages.length;
       setPendingFile(null);
       setMediaError(null);
+      setActionMenuMsg(null);
+      setConfirmDeleteMsg(false);
+      setActionMenuError(null);
+      setEditingMsg(null);
+      setForwardMsg(null);
+      setForwardSearch('');
+      setForwardError(null);
       scrollToBottom('auto');
-    } else if (!isLoadingOlder) {
+    } else if (!isLoadingOlder && messages.length > prevMsgCountRef.current) {
+      prevMsgCountRef.current = messages.length;
       scrollToBottom('smooth');
+    } else {
+      prevMsgCountRef.current = messages.length;
     }
   }, [conversation?.id, messages.length]);
+
+  useEffect(() => {
+    if (!onRegisterOverlayClose) return;
+    onRegisterOverlayClose(() => {
+      if (forwardMsg) {
+        setForwardMsg(null);
+        setForwardError(null);
+        return true;
+      }
+      if (actionMenuMsg) {
+        setActionMenuMsg(null);
+        setConfirmDeleteMsg(false);
+        setActionMenuError(null);
+        return true;
+      }
+      if (lightboxUrl) {
+        setLightboxUrl(null);
+        return true;
+      }
+      if (editingMsg) {
+        setEditingMsg(null);
+        setInputText('');
+        return true;
+      }
+      return false;
+    });
+    return () => onRegisterOverlayClose(null);
+  }, [onRegisterOverlayClose, forwardMsg, actionMenuMsg, lightboxUrl, editingMsg]);
+
+  const triggerHapticFeedback = () => {
+    try {
+      if (typeof window !== 'undefined' && (window as any).AndroidNativeAudio?.vibrate) {
+        (window as any).AndroidNativeAudio.vibrate(30);
+      } else if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        navigator.vibrate(30);
+      }
+    } catch {}
+  };
+
+  const openMessageMenu = (msg: Message) => {
+    if (msg.senderType === 'SYSTEM') return;
+    triggerHapticFeedback();
+    setConfirmDeleteMsg(false);
+    setActionMenuError(null);
+    setActionMenuMsg(msg);
+  };
+
+  const startMsgLongPress = (msg: Message, clientX: number, clientY: number) => {
+    if (msg.senderType === 'SYSTEM') return;
+    if (msgLongPressTimerRef.current) clearTimeout(msgLongPressTimerRef.current);
+    msgTouchStartRef.current = { x: clientX, y: clientY };
+    msgLongPressTimerRef.current = setTimeout(() => {
+      msgLongPressTimerRef.current = null;
+      openMessageMenu(msg);
+    }, 450);
+  };
+
+  const moveMsgLongPress = (clientX: number, clientY: number) => {
+    if (!msgTouchStartRef.current || !msgLongPressTimerRef.current) return;
+    const dx = clientX - msgTouchStartRef.current.x;
+    const dy = clientY - msgTouchStartRef.current.y;
+    if (Math.hypot(dx, dy) > 10) {
+      clearTimeout(msgLongPressTimerRef.current);
+      msgLongPressTimerRef.current = null;
+    }
+  };
+
+  const cancelMsgLongPress = () => {
+    if (msgLongPressTimerRef.current) {
+      clearTimeout(msgLongPressTimerRef.current);
+      msgLongPressTimerRef.current = null;
+    }
+    msgTouchStartRef.current = null;
+  };
+
+  const stripHtmlForPlain = (rawContent: string) =>
+    (typeof rawContent === 'string' ? rawContent : String(rawContent || '')).replace(/<\/?[^>]+(>|$)/g, '');
+
+  const startEditMessage = (msg: Message) => {
+    setActionMenuMsg(null);
+    setConfirmDeleteMsg(false);
+    setActionMenuError(null);
+    setPendingFile(null);
+    setIsInternalNote(!!msg.isInternal);
+    setEditingMsg(msg);
+    setInputText(stripHtmlForPlain(msg.content || ''));
+    setTimeout(() => composerRef.current?.focus(), 60);
+  };
+
+  const cancelEditMode = () => {
+    setEditingMsg(null);
+    setInputText('');
+    setIsInternalNote(false);
+  };
+
+  const handleConfirmDeleteMessage = async () => {
+    if (!actionMenuMsg || !onDeleteMessage || isDeletingMsg) return;
+    setIsDeletingMsg(true);
+    setActionMenuError(null);
+    try {
+      await onDeleteMessage(actionMenuMsg.id);
+      if (editingMsg?.id === actionMenuMsg.id) {
+        cancelEditMode();
+      }
+      setActionMenuMsg(null);
+      setConfirmDeleteMsg(false);
+    } catch (err: any) {
+      setActionMenuError(err?.message || 'မက်ဆေ့ခ်ျ ဖျက်သိမ်းမှု မအောင်မြင်ပါ');
+    } finally {
+      setIsDeletingMsg(false);
+    }
+  };
+
+  const handleOpenForwardPicker = (msg: Message) => {
+    setActionMenuMsg(null);
+    setConfirmDeleteMsg(false);
+    setActionMenuError(null);
+    setForwardSearch('');
+    setForwardError(null);
+    setForwardMsg(msg);
+  };
+
+  const handleForwardToConv = async (targetConvId: string) => {
+    if (!forwardMsg || !onForwardMessage || forwardingConvId) return;
+    setForwardingConvId(targetConvId);
+    setForwardError(null);
+    try {
+      await onForwardMessage(forwardMsg.id, targetConvId);
+      setForwardMsg(null);
+      setForwardSearch('');
+    } catch (err: any) {
+      setForwardError(err?.message || 'မက်ဆေ့ခ်ျ ဆင့်ပို့မှု မအောင်မြင်ပါ');
+    } finally {
+      setForwardingConvId(null);
+    }
+  };
 
   useEffect(() => {
     if (!pendingFile) {
@@ -166,6 +344,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (msgLongPressTimerRef.current) clearTimeout(msgLongPressTimerRef.current);
       if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
       try {
         if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
@@ -391,9 +570,28 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     }
   };
 
-  const handleSend = () => {
+  const handleSend = async () => {
     if (typingIdleTimerRef.current) clearTimeout(typingIdleTimerRef.current);
     onTypingChange?.(false);
+
+    if (editingMsg) {
+      const trimmed = inputText.trim();
+      if (!trimmed || !onEditMessage || isSavingEdit) return;
+      setIsSavingEdit(true);
+      setMediaError(null);
+      try {
+        await onEditMessage(editingMsg.id, trimmed);
+        setEditingMsg(null);
+        setInputText('');
+        setIsInternalNote(false);
+      } catch (err: any) {
+        setMediaError(err?.message || 'မက်ဆေ့ခ်ျ ပြင်ဆင်မှု မအောင်မြင်ပါ');
+      } finally {
+        setIsSavingEdit(false);
+      }
+      return;
+    }
+
     if (pendingFile) {
       handleSendPendingMedia();
       return;
@@ -406,7 +604,12 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === '/' && inputText === '') {
+    if (e.key === 'Escape' && editingMsg) {
+      e.preventDefault();
+      cancelEditMode();
+      return;
+    }
+    if (e.key === '/' && inputText === '' && !editingMsg) {
       setShowCannedDrawer(true);
     }
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -569,30 +772,62 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               );
             }
 
+            const isSelectedForAction = actionMenuMsg?.id === msg.id;
+            const isEdited = !!(msg.editedAt || msg.metadata?.editedAt);
+
             if (isInternal) {
               return (
                 <div key={msg.id} className="mx-auto max-w-lg my-2 w-full">
-                  <div className="bg-amber-50 border border-amber-200 rounded-lg p-2.5 sm:p-3 text-xs text-amber-900 shadow-xs flex items-start gap-2">
+                  <div
+                    onTouchStart={(e) => {
+                      const touch = e.touches[0];
+                      if (touch) startMsgLongPress(msg, touch.clientX, touch.clientY);
+                    }}
+                    onTouchMove={(e) => {
+                      const touch = e.touches[0];
+                      if (touch) moveMsgLongPress(touch.clientX, touch.clientY);
+                    }}
+                    onTouchEnd={cancelMsgLongPress}
+                    onTouchCancel={cancelMsgLongPress}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openMessageMenu(msg);
+                    }}
+                    className={`bg-amber-50 border rounded-lg p-2.5 sm:p-3 text-xs text-amber-900 shadow-xs flex items-start gap-2 msg-bubble-touch transition ${
+                      isSelectedForAction ? 'border-blue-500 ring-2 ring-blue-400/60' : 'border-amber-200'
+                    }`}
+                  >
                     <Lock size={13} className="text-amber-600 mt-0.5 flex-shrink-0" />
                     <div className="flex-1 min-w-0">
                       <div className="font-bold flex items-center justify-between gap-1.5 mb-1">
                         <div className="flex items-center gap-1.5">
                           <span>အတွင်းမှတ်ချက်</span>
                           <span className="text-[10px] text-amber-700 font-normal">• {msg.senderName}</span>
+                          {isEdited && <span className="text-[10px] text-amber-600 font-normal">(ပြင်ဆင်ပြီး)</span>}
                         </div>
-                        {msg.content && (
+                        <div className="flex items-center gap-1">
+                          {msg.content && (
+                            <button
+                              type="button"
+                              onClick={() => handleCopyText(msg.id, msg.content)}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-amber-700 hover:bg-amber-100 transition"
+                              title="ကူးယူမည်"
+                            >
+                              {isCopied ? <Check size={11} className="text-emerald-600" /> : <Copy size={11} />}
+                              <span>{isCopied ? 'ကူးယူပြီး' : 'ကူးယူ'}</span>
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => handleCopyText(msg.id, msg.content)}
-                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-amber-700 hover:bg-amber-100 transition"
-                            title="ကူးယူမည်"
+                            onClick={() => openMessageMenu(msg)}
+                            className="p-0.5 rounded text-amber-700 hover:bg-amber-100 transition"
+                            title="ရွေးချယ်စရာများ"
                           >
-                            {isCopied ? <Check size={11} className="text-emerald-600" /> : <Copy size={11} />}
-                            <span>{isCopied ? 'ကူးယူပြီး' : 'ကူးယူ'}</span>
+                            <MoreHorizontal size={13} />
                           </button>
-                        )}
+                        </div>
                       </div>
-                      <p className="leading-relaxed [overflow-wrap:anywhere] break-words select-text cursor-text selectable-text">
+                      <p className="leading-relaxed [overflow-wrap:anywhere] break-words select-text cursor-text selectable-text msg-bubble-touch">
                         {msg.content}
                       </p>
                     </div>
@@ -622,16 +857,31 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       minute: '2-digit',
                     })}
                   </span>
+                  {isEdited && <span className="text-[10px] italic text-slate-400">(ပြင်ဆင်ပြီး)</span>}
                 </div>
 
                 <div
-                  className={`p-2.5 sm:p-3.5 rounded-2xl text-xs sm:text-sm leading-relaxed shadow-xs [overflow-wrap:anywhere] break-words whitespace-pre-wrap select-text cursor-text selectable-text ${
+                  onTouchStart={(e) => {
+                    const touch = e.touches[0];
+                    if (touch) startMsgLongPress(msg, touch.clientX, touch.clientY);
+                  }}
+                  onTouchMove={(e) => {
+                    const touch = e.touches[0];
+                    if (touch) moveMsgLongPress(touch.clientX, touch.clientY);
+                  }}
+                  onTouchEnd={cancelMsgLongPress}
+                  onTouchCancel={cancelMsgLongPress}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    openMessageMenu(msg);
+                  }}
+                  className={`p-2.5 sm:p-3.5 rounded-2xl text-xs sm:text-sm leading-relaxed shadow-xs [overflow-wrap:anywhere] break-words whitespace-pre-wrap select-text cursor-text selectable-text msg-bubble-touch transition ${
                     isCustomer
                       ? 'bg-white text-slate-800 border border-slate-200/80 rounded-tl-sm'
                       : isBot
                       ? 'bg-blue-50 text-blue-950 border border-blue-200 rounded-tr-sm'
                       : 'bg-blue-600 text-white rounded-tr-sm'
-                  }`}
+                  } ${isSelectedForAction ? 'ring-2 ring-blue-400/80 ring-offset-1' : ''}`}
                 >
                   {resolvedMediaUrl && (msg.type === 'IMAGE' || (!msg.type && !resolvedMediaUrl.includes('.ogg'))) && (
                     <div className="mb-2 relative group">
@@ -682,12 +932,12 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     </a>
                   )}
 
-                  <div className="whitespace-pre-wrap leading-relaxed [overflow-wrap:anywhere] break-words select-text cursor-text selectable-text">
+                  <div className="whitespace-pre-wrap leading-relaxed [overflow-wrap:anywhere] break-words select-text cursor-text selectable-text msg-bubble-touch">
                     {renderFormattedContent(msg.content, isCustomer, isBot)}
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 mt-1 px-0.5 text-[10px] text-slate-400">
+                <div className="flex items-center gap-1.5 mt-1 px-0.5 text-[10px] text-slate-400">
                   {!isCustomer && (
                     <span className="inline-flex items-center gap-1">
                       {msg.status === 'sending' ? (
@@ -729,6 +979,14 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       <span>{isCopied ? 'ကူးယူပြီး' : 'ကူးယူ'}</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => openMessageMenu(msg)}
+                    className="inline-flex items-center p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 active:bg-slate-200 transition"
+                    title="Copy, Edit, Forward, Delete"
+                  >
+                    <MoreHorizontal size={13} />
+                  </button>
                 </div>
               </div>
             );
@@ -841,55 +1099,86 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           </div>
         ) : (
           <>
-            {/* Toggle Mode: Customer Reply vs Internal Note */}
-            <div className="flex items-center justify-between gap-1 mb-1.5 w-full overflow-x-auto no-scrollbar py-0.5">
-              <div className="flex items-center gap-1 shrink-0">
+            {/* Edit Mode Bar */}
+            {editingMsg && (
+              <div className="mb-2 px-3 py-2 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Pencil size={14} className="text-blue-600 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-bold text-blue-700">မက်ဆေ့ခ်ျ ပြင်ဆင်နေသည်...</p>
+                    <p className="text-[11px] text-slate-600 truncate">
+                      {stripHtmlForPlain(editingMsg.content || '')}
+                    </p>
+                  </div>
+                </div>
                 <button
-                  onClick={() => setIsInternalNote(false)}
-                  className={`px-2 py-0.5 rounded-md text-[11px] sm:text-xs font-semibold transition-colors shrink-0 ${
-                    !isInternalNote
-                      ? 'bg-blue-100 text-blue-700 font-bold'
-                      : 'text-slate-500 hover:text-slate-800'
-                  }`}
+                  type="button"
+                  onClick={cancelEditMode}
+                  disabled={isSavingEdit}
+                  className="p-1 text-slate-500 hover:text-rose-600 rounded-lg shrink-0"
+                  title="ပြင်ဆင်မှု ပယ်ဖျက်မည်"
                 >
-                  စာပြန်ရန်
-                </button>
-                <button
-                  onClick={() => setIsInternalNote(true)}
-                  className={`px-2 py-0.5 rounded-md text-[11px] sm:text-xs font-semibold flex items-center gap-1 transition-colors shrink-0 ${
-                    isInternalNote
-                      ? 'bg-amber-100 text-amber-800 font-bold'
-                      : 'text-slate-500 hover:text-slate-800'
-                  }`}
-                >
-                  <Lock size={11} />
-                  <span>အတွင်းမှတ်ချက်</span>
+                  <X size={15} />
                 </button>
               </div>
+            )}
 
-              <button
-                onClick={() => setShowCannedDrawer(!showCannedDrawer)}
-                className="flex items-center gap-0.5 text-[11px] sm:text-xs text-blue-600 hover:text-blue-700 font-medium px-1.5 py-0.5 rounded shrink-0"
-              >
-                <Zap size={12} className="text-amber-500" />
-                <span>ဖြတ်လမ်း (/)</span>
-              </button>
-            </div>
+            {/* Toggle Mode: Customer Reply vs Internal Note */}
+            {!editingMsg && (
+              <div className="flex items-center justify-between gap-1 mb-1.5 w-full overflow-x-auto no-scrollbar py-0.5">
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    onClick={() => setIsInternalNote(false)}
+                    className={`px-2 py-0.5 rounded-md text-[11px] sm:text-xs font-semibold transition-colors shrink-0 ${
+                      !isInternalNote
+                        ? 'bg-blue-100 text-blue-700 font-bold'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    စာပြန်ရန်
+                  </button>
+                  <button
+                    onClick={() => setIsInternalNote(true)}
+                    className={`px-2 py-0.5 rounded-md text-[11px] sm:text-xs font-semibold flex items-center gap-1 transition-colors shrink-0 ${
+                      isInternalNote
+                        ? 'bg-amber-100 text-amber-800 font-bold'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    <Lock size={11} />
+                    <span>အတွင်းမှတ်ချက်</span>
+                  </button>
+                </div>
+
+                <button
+                  onClick={() => setShowCannedDrawer(!showCannedDrawer)}
+                  className="flex items-center gap-0.5 text-[11px] sm:text-xs text-blue-600 hover:text-blue-700 font-medium px-1.5 py-0.5 rounded shrink-0"
+                >
+                  <Zap size={12} className="text-amber-500" />
+                  <span>ဖြတ်လမ်း (/)</span>
+                </button>
+              </div>
+            )}
 
             {/* Input Textarea & Action Buttons */}
             <div
               className={`flex items-end gap-1.5 sm:gap-2 border rounded-xl p-2 sm:p-2.5 transition-all w-full ${
-                isInternalNote
+                editingMsg
+                  ? 'bg-blue-50/40 border-blue-400 ring-2 ring-blue-500/20'
+                  : isInternalNote
                   ? 'bg-amber-50/50 border-amber-300 ring-2 ring-amber-400/20'
                   : 'border-slate-300 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/20'
               }`}
             >
               <textarea
+                ref={composerRef}
                 value={inputText}
                 onChange={(e) => triggerTypingUpdate(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder={
-                  pendingFile
+                  editingMsg
+                    ? 'ပြင်ဆင်မည့် စာသား ရေးသားပါ... (Esc နှိပ်၍ ပယ်ဖျက်နိုင်သည်)'
+                    : pendingFile
                     ? 'ပုံ/ဖိုင် နှင့်အတူ တွဲပို့မည့် စာသား (Optional)...'
                     : isInternalNote
                     ? 'အတွင်းမှတ်ချက် ရေးရန်...'
@@ -900,7 +1189,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               />
 
               <div className="flex items-center gap-1 shrink-0">
-                {onSendMedia && !isInternalNote && (
+                {onSendMedia && !isInternalNote && !editingMsg && (
                   <>
                     <button
                       type="button"
@@ -926,22 +1215,267 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
                 <button
                   onClick={handleSend}
-                  disabled={isUploadingMedia || (!inputText.trim() && !pendingFile)}
+                  disabled={isUploadingMedia || isSavingEdit || (!inputText.trim() && !pendingFile)}
+                  title={editingMsg ? 'ပြင်ဆင်ချက် သိမ်းမည်' : 'ပေးပို့မည်'}
                   className={`p-2 sm:p-2.5 rounded-lg text-white transition-all shrink-0 ${
                     inputText.trim() || pendingFile
-                      ? isInternalNote
+                      ? editingMsg
+                        ? 'bg-emerald-600 hover:bg-emerald-700 shadow-md shadow-emerald-500/20'
+                        : isInternalNote
                         ? 'bg-amber-600 hover:bg-amber-700'
                         : 'bg-blue-600 hover:bg-blue-700 shadow-md shadow-blue-500/20'
                       : 'bg-slate-300 cursor-not-allowed'
                   }`}
                 >
-                  {isUploadingMedia ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} />}
+                  {isUploadingMedia || isSavingEdit ? (
+                    <Loader2 size={15} className="animate-spin" />
+                  ) : editingMsg ? (
+                    <Check size={15} />
+                  ) : (
+                    <Send size={15} />
+                  )}
                 </button>
               </div>
             </div>
           </>
         )}
       </footer>
+
+      {/* Long-Press / Right-Click Message Action Sheet Modal */}
+      {actionMenuMsg && (
+        <div
+          className="fixed inset-0 z-[65] bg-slate-900/50 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-150"
+          onClick={() => {
+            if (isDeletingMsg) return;
+            setActionMenuMsg(null);
+            setConfirmDeleteMsg(false);
+            setActionMenuError(null);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pb-safe"
+          >
+            <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/80 flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wide">
+                  {actionMenuMsg.isInternal ? 'အတွင်းမှတ်ချက်' : actionMenuMsg.senderName}
+                </p>
+                <p className="text-xs text-slate-800 line-clamp-2 mt-0.5 break-words">
+                  {stripHtmlForPlain(actionMenuMsg.content || '') || '[Media Attachment]'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (isDeletingMsg) return;
+                  setActionMenuMsg(null);
+                  setConfirmDeleteMsg(false);
+                  setActionMenuError(null);
+                }}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg shrink-0"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {actionMenuError && (
+              <div className="mx-3 mt-3 px-3 py-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs">
+                {actionMenuError}
+              </div>
+            )}
+
+            <div className="p-2.5 space-y-1">
+              {actionMenuMsg.content && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const msg = actionMenuMsg;
+                    setActionMenuMsg(null);
+                    setConfirmDeleteMsg(false);
+                    handleCopyText(msg.id, msg.content);
+                  }}
+                  className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-800 hover:bg-slate-100 active:bg-slate-200 transition text-left"
+                >
+                  <Copy size={17} className="text-slate-600 shrink-0" />
+                  <span>ကူးယူရန် (Copy)</span>
+                </button>
+              )}
+
+              {onEditMessage && actionMenuMsg.senderType !== 'CUSTOMER' && (
+                <button
+                  type="button"
+                  onClick={() => startEditMessage(actionMenuMsg)}
+                  className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-blue-700 hover:bg-blue-50 active:bg-blue-100 transition text-left"
+                >
+                  <Pencil size={17} className="text-blue-600 shrink-0" />
+                  <span>ပြင်ဆင်ရန် (Edit)</span>
+                </button>
+              )}
+
+              {onForwardMessage && !actionMenuMsg.isInternal && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenForwardPicker(actionMenuMsg)}
+                  className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-emerald-700 hover:bg-emerald-50 active:bg-emerald-100 transition text-left"
+                >
+                  <Forward size={17} className="text-emerald-600 shrink-0" />
+                  <span>ဆင့်ပို့ရန် (Forward)</span>
+                </button>
+              )}
+
+              {onDeleteMessage && (
+                <>
+                  {!confirmDeleteMsg ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteMsg(true)}
+                      className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-rose-600 hover:bg-rose-50 active:bg-rose-100 transition text-left"
+                    >
+                      <Trash2 size={17} className="text-rose-600 shrink-0" />
+                      <span>ဖျက်ရန် (Delete)</span>
+                    </button>
+                  ) : (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 space-y-2 mt-1">
+                      <p className="text-xs font-bold text-rose-800">
+                        ဤမက်ဆေ့ခ်ျကို ဖျက်မည်မှာ သေချာပါသလား?
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleConfirmDeleteMessage}
+                          disabled={isDeletingMsg}
+                          className="flex-1 py-2 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-60"
+                        >
+                          {isDeletingMsg && <Loader2 size={13} className="animate-spin" />}
+                          <span>သေချာသည်၊ ဖျက်မည်</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteMsg(false)}
+                          disabled={isDeletingMsg}
+                          className="py-2 px-3 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-100"
+                        >
+                          မဖျက်တော့ပါ
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Forward Message Conversation Picker Modal */}
+      {forwardMsg && (
+        <div
+          className="fixed inset-0 z-[66] bg-slate-900/55 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-150"
+          onClick={() => {
+            if (forwardingConvId) return;
+            setForwardMsg(null);
+            setForwardError(null);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl border border-slate-200 flex flex-col max-h-[82vh] overflow-hidden"
+          >
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+              <div className="flex items-center gap-2">
+                <Forward size={17} className="text-emerald-600" />
+                <h3 className="text-sm font-bold text-slate-900">မက်ဆေ့ခ်ျ ဆင့်ပို့မည့် Chat ရွေးချယ်ပါ</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (forwardingConvId) return;
+                  setForwardMsg(null);
+                  setForwardError(null);
+                }}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg"
+              >
+                <X size={17} />
+              </button>
+            </div>
+
+            <div className="px-4 py-2.5 border-b border-slate-100 bg-slate-50/50">
+              <p className="text-[11px] text-slate-500 mb-1.5 line-clamp-2 break-words">
+                “{stripHtmlForPlain(forwardMsg.content || '') || '[Media Attachment]'}”
+              </p>
+              <div className="relative">
+                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={forwardSearch}
+                  onChange={(e) => setForwardSearch(e.target.value)}
+                  placeholder="အမည် သို့မဟုတ် ဖုန်းနံပါတ်ဖြင့် ရှာရန်..."
+                  className="w-full pl-8 pr-3 py-2 text-xs bg-white border border-slate-200 rounded-xl outline-none focus:border-blue-500"
+                />
+              </div>
+              {forwardError && (
+                <div className="mt-2 px-3 py-1.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs">
+                  {forwardError}
+                </div>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-2 space-y-1">
+              {conversations
+                .filter((c) => {
+                  if (!c || c.status === 'CLOSED') return false;
+                  const q = forwardSearch.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    (c.customer?.name || '').toLowerCase().includes(q) ||
+                    (c.customer?.phone || '').toLowerCase().includes(q) ||
+                    (c.channelType || '').toLowerCase().includes(q)
+                  );
+                })
+                .map((targetConv) => {
+                  const isCurrent = targetConv.id === conversation?.id;
+                  const isBusy = forwardingConvId === targetConv.id;
+                  return (
+                    <button
+                      key={targetConv.id}
+                      type="button"
+                      disabled={!!forwardingConvId}
+                      onClick={() => handleForwardToConv(targetConv.id)}
+                      className="w-full flex items-center justify-between gap-2.5 p-2.5 rounded-xl hover:bg-slate-100 active:bg-slate-200 transition text-left disabled:opacity-60"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-9 h-9 rounded-full bg-blue-100 text-blue-700 flex items-center justify-center font-bold text-xs shrink-0">
+                          {targetConv.customer?.name ? targetConv.customer.name.slice(0, 2).toUpperCase() : 'CU'}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-bold text-slate-900 truncate">
+                              {targetConv.customer?.name || 'ဧည့်သည်ဝယ်သူ'}
+                            </span>
+                            <ChannelBadge channel={targetConv.channelType} showLabel={false} />
+                            {isCurrent && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 font-semibold shrink-0">
+                                လက်ရှိ Chat
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                            {targetConv.lastMessageSnippet || targetConv.customer?.phone || 'Chat'}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="shrink-0 text-xs font-semibold text-emerald-600 flex items-center gap-1">
+                        {isBusy ? <Loader2 size={14} className="animate-spin" /> : <Forward size={14} />}
+                        <span>ပို့မည်</span>
+                      </span>
+                    </button>
+                  );
+                })}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

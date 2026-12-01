@@ -9,6 +9,8 @@ interface UseSocketProps {
   token?: string | null;
   onIncomingMessage?: (data: any) => void;
   onOutgoingMessage?: (data: any) => void;
+  onMessageUpdated?: (data: any) => void;
+  onMessageDeleted?: (data: any) => void;
   onConversationAssigned?: (data: any) => void;
   onConversationResolved?: (data: any) => void;
   onAgentTyping?: (data: { conversationId: string; agentId?: string; agentName?: string; isTyping?: boolean }) => void;
@@ -23,6 +25,8 @@ export function useSocket({
   token,
   onIncomingMessage,
   onOutgoingMessage,
+  onMessageUpdated,
+  onMessageDeleted,
   onConversationAssigned,
   onConversationResolved,
   onAgentTyping,
@@ -38,6 +42,12 @@ export function useSocket({
 
   const onOutgoingMessageRef = useRef(onOutgoingMessage);
   onOutgoingMessageRef.current = onOutgoingMessage;
+
+  const onMessageUpdatedRef = useRef(onMessageUpdated);
+  onMessageUpdatedRef.current = onMessageUpdated;
+
+  const onMessageDeletedRef = useRef(onMessageDeleted);
+  onMessageDeletedRef.current = onMessageDeleted;
 
   const onConversationAssignedRef = useRef(onConversationAssigned);
   onConversationAssignedRef.current = onConversationAssigned;
@@ -115,6 +125,14 @@ export function useSocket({
       onAgentStatusUpdateRef.current?.(data);
     });
 
+    socket.on(SOCKET_EVENTS.MESSAGE_UPDATED, (data) => {
+      onMessageUpdatedRef.current?.(data);
+    });
+
+    socket.on(SOCKET_EVENTS.MESSAGE_DELETED, (data) => {
+      onMessageDeletedRef.current?.(data);
+    });
+
     return () => {
       socket.off('chat:incoming_message', handleIncoming);
       socket.off('chat:outgoing_message', handleOutgoing);
@@ -123,6 +141,8 @@ export function useSocket({
       socket.off(SOCKET_EVENTS.AGENT_TYPING);
       socket.off(SOCKET_EVENTS.MESSAGE_DELIVERED);
       socket.off(SOCKET_EVENTS.AGENT_STATUS_UPDATE);
+      socket.off(SOCKET_EVENTS.MESSAGE_UPDATED);
+      socket.off(SOCKET_EVENTS.MESSAGE_DELETED);
       socket.disconnect();
     };
   }, [organizationId, agentId, token]);

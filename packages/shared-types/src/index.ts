@@ -89,6 +89,8 @@ export const SOCKET_EVENTS = {
   INCOMING_MESSAGE: 'chat:incoming_message',
   OUTGOING_MESSAGE: 'chat:outgoing_message',
   MESSAGE_DELIVERED: 'chat:message_delivered',
+  MESSAGE_UPDATED: 'chat:message_updated',
+  MESSAGE_DELETED: 'chat:message_deleted',
   AGENT_TYPING: 'chat:agent_typing',
   CUSTOMER_TYPING: 'chat:customer_typing',
 

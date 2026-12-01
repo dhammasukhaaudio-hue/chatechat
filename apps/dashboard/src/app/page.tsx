@@ -439,6 +439,7 @@ export default function InboxPage() {
   showProfileModalRef.current = showProfileModal;
   const actionMenuConvIdRef = useRef(actionMenuConvId);
   actionMenuConvIdRef.current = actionMenuConvId;
+  const chatOverlayCloseRef = useRef<(() => boolean) | null>(null);
 
   // Responsive: On mobile screens upon initial load, show conversation list instead of defaulting to a selected chat
   useEffect(() => {
@@ -458,6 +459,9 @@ export default function InboxPage() {
     if (typeof window === 'undefined') return;
 
     (window as any).__chatechatHandleBack = () => {
+      if (chatOverlayCloseRef.current && chatOverlayCloseRef.current()) {
+        return true;
+      }
       if (showProfileModalRef.current) {
         setShowProfileModal(false);
         return true;
@@ -1350,6 +1354,61 @@ export default function InboxPage() {
         return next;
       });
     },
+    onMessageUpdated: (data: any) => {
+      const convId = data?.conversationId || data?.message?.conversationId;
+      const updatedMsg = data?.message;
+      if (!convId || !updatedMsg?.id) return;
+      setMessages((prev) => {
+        const list = prev[convId];
+        if (!list) return prev;
+        const nextList = list.map((m) => (m.id === updatedMsg.id ? { ...m, ...updatedMsg } : m));
+        const next = { ...prev, [convId]: nextList };
+        try { localStorage.setItem(msgStorageKey, JSON.stringify(next)); } catch {}
+        return next;
+      });
+      if (data?.lastMessageSnippet !== undefined) {
+        setConversations((prev) => {
+          const next = prev.map((c) =>
+            c.id === convId
+              ? {
+                  ...c,
+                  lastMessageSnippet: data.lastMessageSnippet,
+                  ...(data.lastMessageAt ? { lastMessageAt: data.lastMessageAt } : {}),
+                }
+              : c
+          );
+          try { localStorage.setItem(convStorageKey, JSON.stringify(next)); } catch {}
+          return next;
+        });
+      }
+    },
+    onMessageDeleted: (data: any) => {
+      const convId = data?.conversationId;
+      const deletedId = data?.messageId;
+      if (!convId || !deletedId) return;
+      setMessages((prev) => {
+        const list = prev[convId];
+        if (!list) return prev;
+        const next = { ...prev, [convId]: list.filter((m) => m.id !== deletedId) };
+        try { localStorage.setItem(msgStorageKey, JSON.stringify(next)); } catch {}
+        return next;
+      });
+      if (data?.lastMessageSnippet !== undefined) {
+        setConversations((prev) => {
+          const next = prev.map((c) =>
+            c.id === convId
+              ? {
+                  ...c,
+                  lastMessageSnippet: data.lastMessageSnippet,
+                  ...(data.lastMessageAt ? { lastMessageAt: data.lastMessageAt } : {}),
+                }
+              : c
+          );
+          try { localStorage.setItem(convStorageKey, JSON.stringify(next)); } catch {}
+          return next;
+        });
+      }
+    },
     onConversationAssigned: (data) => {
       setConversations((prev) => {
         const next = prev.map((c) =>
@@ -1468,13 +1527,14 @@ export default function InboxPage() {
         })
           .then((r) => r.json())
           .then((resData) => {
-            if (resData?.success && resData?.externalMessageId) {
-              const serverMsgId = `msg_agent_${resData.externalMessageId}`;
+            if (resData?.success && (resData?.message || resData?.externalMessageId)) {
+              const serverMsg = resData.message;
+              const serverMsgId = serverMsg?.id || `msg_agent_${resData.externalMessageId}`;
               setMessages((prev) => {
                 const list = prev[activeConversationId] || [];
                 const updatedList = list.map((m) =>
                   m.id === clientMessageId || m.clientMessageId === clientMessageId
-                    ? { ...m, id: serverMsgId, clientMessageId, status: 'sent' as const }
+                    ? { ...(serverMsg || m), id: serverMsgId, clientMessageId, status: 'sent' as const }
                     : m
                 );
                 const next = { ...prev, [activeConversationId]: updatedList };
@@ -1789,6 +1849,146 @@ export default function InboxPage() {
     }
 
     showToastMessage('စကားပြောမှတ်တမ်း ဖျက်ပြီးပါပြီ');
+  };
+
+  const handleEditMessage = async (messageId: string, newContent: string) => {
+    if (!activeConversationId) return;
+    const convId = activeConversationId;
+    const res = await authFetch(
+      `${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(convId)}/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: newContent }),
+      }
+    );
+    const json = await res.json();
+    if (!res.ok || !json?.success) {
+      throw new Error(json?.error || 'မက်ဆေ့ခ်ျ ပြင်ဆင်မှု မအောင်မြင်ပါ');
+    }
+
+    const updatedMsg = json.data;
+    setMessages((prev) => {
+      const list = prev[convId] || [];
+      const next = {
+        ...prev,
+        [convId]: list.map((m) => (m.id === messageId ? { ...m, ...updatedMsg } : m)),
+      };
+      try { localStorage.setItem(msgStorageKey, JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    if (json.lastMessageSnippet !== undefined) {
+      setConversations((prev) => {
+        const next = prev.map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                lastMessageSnippet: json.lastMessageSnippet,
+                ...(json.lastMessageAt ? { lastMessageAt: json.lastMessageAt } : {}),
+              }
+            : c
+        );
+        try { localStorage.setItem(convStorageKey, JSON.stringify(next)); } catch {}
+        return next;
+      });
+    }
+
+    showToastMessage(
+      json.telegramWarning
+        ? 'App ထဲတွင် ပြင်ဆင်ပြီးပါပြီ (Telegram တွင် ၄၈ နာရီကျော်ပါက ပြင်၍မရပါ)'
+        : 'မက်ဆေ့ခ်ျ ပြင်ဆင်ပြီးပါပြီ'
+    );
+  };
+
+  const handleDeleteMessage = async (messageId: string) => {
+    if (!activeConversationId) return;
+    const convId = activeConversationId;
+    const res = await authFetch(
+      `${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(convId)}/messages/${encodeURIComponent(messageId)}`,
+      { method: 'DELETE' }
+    );
+    const json = await res.json();
+    if (!res.ok || !json?.success) {
+      throw new Error(json?.error || 'မက်ဆေ့ခ်ျ ဖျက်သိမ်းမှု မအောင်မြင်ပါ');
+    }
+
+    setMessages((prev) => {
+      const list = prev[convId] || [];
+      const next = {
+        ...prev,
+        [convId]: list.filter((m) => m.id !== messageId),
+      };
+      try { localStorage.setItem(msgStorageKey, JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    if (json.lastMessageSnippet !== undefined) {
+      setConversations((prev) => {
+        const next = prev.map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                lastMessageSnippet: json.lastMessageSnippet,
+                ...(json.lastMessageAt ? { lastMessageAt: json.lastMessageAt } : {}),
+              }
+            : c
+        );
+        try { localStorage.setItem(convStorageKey, JSON.stringify(next)); } catch {}
+        return next;
+      });
+    }
+
+    showToastMessage('မက်ဆေ့ခ်ျ ဖျက်ပြီးပါပြီ');
+  };
+
+  const handleForwardMessage = async (messageId: string, targetConversationId: string) => {
+    if (!activeConversationId) return;
+    const convId = activeConversationId;
+    const res = await authFetch(
+      `${getApiBaseUrl()}/api/v1/chat/conversations/${encodeURIComponent(convId)}/messages/${encodeURIComponent(messageId)}/forward`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetConversationId }),
+      }
+    );
+    const json = await res.json();
+    if (!res.ok || !json?.success) {
+      throw new Error(json?.error || 'မက်ဆေ့ခ်ျ ဆင့်ပို့မှု မအောင်မြင်ပါ');
+    }
+
+    const forwardedMsg = json.data;
+    if (forwardedMsg) {
+      setMessages((prev) => {
+        const existing = prev[targetConversationId] || [];
+        const exists = existing.some((m) => m.id === forwardedMsg.id);
+        const next = {
+          ...prev,
+          [targetConversationId]: exists ? existing : [...existing, forwardedMsg],
+        };
+        try { localStorage.setItem(msgStorageKey, JSON.stringify(next)); } catch {}
+        return next;
+      });
+      setConversations((prev) => {
+        const next = prev
+          .map((c) =>
+            c.id === targetConversationId
+              ? {
+                  ...c,
+                  lastMessageSnippet: forwardedMsg.content,
+                  lastMessageAt: forwardedMsg.createdAt || new Date().toISOString(),
+                }
+              : c
+          )
+          .sort((a, b) => new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime());
+        try { localStorage.setItem(convStorageKey, JSON.stringify(next)); } catch {}
+        return next;
+      });
+    }
+
+    const targetConv = conversations.find((c) => c.id === targetConversationId);
+    showToastMessage(`${targetConv?.customer?.name || 'စကားဝိုင်း'} ထံ ဆင့်ပို့ပြီးပါပြီ`);
   };
 
   const handleResolve = () => {
@@ -2126,14 +2326,21 @@ export default function InboxPage() {
               >
                 <ChatArea
                   conversation={activeConversation}
+                  conversations={conversations}
                   messages={currentMessages}
                   cannedResponses={cannedResponses}
                   onSendMessage={handleSendMessage}
                   onSendMedia={handleSendMedia}
+                  onEditMessage={handleEditMessage}
+                  onDeleteMessage={handleDeleteMessage}
+                  onForwardMessage={handleForwardMessage}
                   onAssignToMe={handleAssignToMe}
                   onResolve={handleResolve}
                   onBack={() => setActiveConversationId(null)}
                   onToggleProfile={() => setShowMobileProfile((p) => !p)}
+                  onRegisterOverlayClose={(closer) => {
+                    chatOverlayCloseRef.current = closer;
+                  }}
                   hasMoreMessages={activeConversationId ? !!msgHasMoreByConv[activeConversationId] : false}
                   isLoadingOlder={isLoadingOlderMsgs}
                   onLoadOlderMessages={() => {

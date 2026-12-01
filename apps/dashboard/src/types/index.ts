@@ -54,6 +54,9 @@ export interface Message {
   content: string;
   mediaUrl?: string;
   isInternal: boolean;
+  externalMessageId?: string | null;
+  editedAt?: string | null;
+  metadata?: Record<string, any> | null;
   readAt?: string | null;
   createdAt: string;
   status?: 'sending' | 'sent' | 'delivered' | 'read' | 'failed';

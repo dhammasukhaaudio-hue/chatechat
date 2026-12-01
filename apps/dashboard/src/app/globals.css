@@ -57,3 +57,11 @@ body {
   -webkit-touch-callout: default;
   touch-action: auto;
 }
+
+@media (pointer: coarse) {
+  .msg-bubble-touch {
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+}
