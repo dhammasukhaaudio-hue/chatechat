@@ -386,6 +386,22 @@ export default function InboxPage() {
     activeConvIdRef.current = activeConversationId;
   }, [activeConversationId]);
   const [lang, setLang] = useState<Language>('my');
+  const langHydratedRef = useRef(false);
+  useEffect(() => {
+    try {
+      const savedLang = localStorage.getItem('chatechat_lang');
+      if (savedLang === 'en' || savedLang === 'my') {
+        setLang(savedLang);
+      }
+    } catch {}
+    langHydratedRef.current = true;
+  }, []);
+  useEffect(() => {
+    if (!langHydratedRef.current) return;
+    try {
+      localStorage.setItem('chatechat_lang', lang);
+    } catch {}
+  }, [lang]);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [showMobileProfile, setShowMobileProfile] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
@@ -1773,7 +1789,11 @@ export default function InboxPage() {
       }).catch(() => {});
     }
 
-    showToastMessage('ပြီးစီးပြီ စာရင်းထဲသို့ ပြောင်းရွှေ့ပြီးပါပြီ');
+    showToastMessage(
+      lang === 'my'
+        ? 'ပြီးစီးပြီ စာရင်းထဲသို့ ပြောင်းရွှေ့ပြီးပါပြီ'
+        : 'Conversation moved to Resolved'
+    );
   };
 
   const handleReopenConversation = (targetId: string) => {
@@ -1808,7 +1828,11 @@ export default function InboxPage() {
       }).catch(() => {});
     }
 
-    showToastMessage('All Chat ထဲသို့ ပြန်ထည့်ပြီးပါပြီ');
+    showToastMessage(
+      lang === 'my'
+        ? 'All Chat ထဲသို့ ပြန်ထည့်ပြီးပါပြီ'
+        : 'Conversation moved back to Inbox'
+    );
   };
 
   const handleDeleteConversation = (targetId: string) => {
@@ -1848,7 +1872,9 @@ export default function InboxPage() {
       }).catch(() => {});
     }
 
-    showToastMessage('စကားပြောမှတ်တမ်း ဖျက်ပြီးပါပြီ');
+    showToastMessage(
+      lang === 'my' ? 'စကားပြောမှတ်တမ်း ဖျက်ပြီးပါပြီ' : 'Conversation deleted'
+    );
   };
 
   const handleEditMessage = async (messageId: string, newContent: string) => {
@@ -1864,7 +1890,7 @@ export default function InboxPage() {
     );
     const json = await res.json();
     if (!res.ok || !json?.success) {
-      throw new Error(json?.error || 'မက်ဆေ့ခ်ျ ပြင်ဆင်မှု မအောင်မြင်ပါ');
+      throw new Error(json?.error || (lang === 'my' ? 'မက်ဆေ့ခ်ျ ပြင်ဆင်မှု မအောင်မြင်ပါ' : 'Failed to edit message'));
     }
 
     const updatedMsg = json.data;
@@ -1896,8 +1922,12 @@ export default function InboxPage() {
 
     showToastMessage(
       json.telegramWarning
-        ? 'App ထဲတွင် ပြင်ဆင်ပြီးပါပြီ (Telegram တွင် ၄၈ နာရီကျော်ပါက ပြင်၍မရပါ)'
-        : 'မက်ဆေ့ခ်ျ ပြင်ဆင်ပြီးပါပြီ'
+        ? lang === 'my'
+          ? 'App ထဲတွင် ပြင်ဆင်ပြီးပါပြီ (Telegram တွင် ၄၈ နာရီကျော်ပါက ပြင်၍မရပါ)'
+          : 'Updated in app (Telegram messages older than 48h cannot be edited remotely)'
+        : lang === 'my'
+        ? 'မက်ဆေ့ခ်ျ ပြင်ဆင်ပြီးပါပြီ'
+        : 'Message updated'
     );
   };
 
@@ -1910,7 +1940,7 @@ export default function InboxPage() {
     );
     const json = await res.json();
     if (!res.ok || !json?.success) {
-      throw new Error(json?.error || 'မက်ဆေ့ခ်ျ ဖျက်သိမ်းမှု မအောင်မြင်ပါ');
+      throw new Error(json?.error || (lang === 'my' ? 'မက်ဆေ့ခ်ျ ဖျက်သိမ်းမှု မအောင်မြင်ပါ' : 'Failed to delete message'));
     }
 
     setMessages((prev) => {
@@ -1939,7 +1969,7 @@ export default function InboxPage() {
       });
     }
 
-    showToastMessage('မက်ဆေ့ခ်ျ ဖျက်ပြီးပါပြီ');
+    showToastMessage(lang === 'my' ? 'မက်ဆေ့ခ်ျ ဖျက်ပြီးပါပြီ' : 'Message deleted');
   };
 
   const handleForwardMessage = async (messageId: string, targetConversationId: string) => {
@@ -1955,7 +1985,7 @@ export default function InboxPage() {
     );
     const json = await res.json();
     if (!res.ok || !json?.success) {
-      throw new Error(json?.error || 'မက်ဆေ့ခ်ျ ဆင့်ပို့မှု မအောင်မြင်ပါ');
+      throw new Error(json?.error || (lang === 'my' ? 'မက်ဆေ့ခ်ျ ဆင့်ပို့မှု မအောင်မြင်ပါ' : 'Failed to forward message'));
     }
 
     const forwardedMsg = json.data;
@@ -1988,7 +2018,8 @@ export default function InboxPage() {
     }
 
     const targetConv = conversations.find((c) => c.id === targetConversationId);
-    showToastMessage(`${targetConv?.customer?.name || 'စကားဝိုင်း'} ထံ ဆင့်ပို့ပြီးပါပြီ`);
+    const targetName = targetConv?.customer?.name || (lang === 'my' ? 'စကားဝိုင်း' : 'conversation');
+    showToastMessage(lang === 'my' ? `${targetName} ထံ ဆင့်ပို့ပြီးပါပြီ` : `Forwarded to ${targetName}`);
   };
 
   const handleResolve = () => {
@@ -2315,6 +2346,7 @@ export default function InboxPage() {
                   }}
                   searchMessageHits={searchMessageHits}
                   isSearching={isSearchingMessages}
+                  lang={lang}
                 />
               </div>
 
@@ -2354,6 +2386,7 @@ export default function InboxPage() {
                   }}
                   onCreateCanned={handleCreateCanned}
                   onDeleteCanned={handleDeleteCanned}
+                  lang={lang}
                 />
               </div>
 
@@ -2363,6 +2396,7 @@ export default function InboxPage() {
                   <CustomerProfile
                     customer={activeConversation.customer}
                     conversation={activeConversation}
+                    lang={lang}
                     onUpdateCustomer={(updated) => {
                       const convIdToUpdate = activeConversationId;
                       setConversations((prev) => {
@@ -2416,6 +2450,7 @@ export default function InboxPage() {
                       <CustomerProfile
                         customer={activeConversation.customer}
                         conversation={activeConversation}
+                        lang={lang}
                         onUpdateCustomer={(updated) => {
                           const convIdToUpdate = activeConversationId;
                           setConversations((prev) => {
@@ -2537,7 +2572,7 @@ export default function InboxPage() {
                   </span>
                 )}
               </div>
-              <span className="text-[10px] mt-1">Inbox</span>
+              <span className="text-[10px] mt-1">{lang === 'my' ? 'မက်ဆေ့ခ်ျ' : 'Inbox'}</span>
             </button>
 
             <button
@@ -2547,7 +2582,7 @@ export default function InboxPage() {
               }`}
             >
               <Users size={19} />
-              <span className="text-[10px] mt-1">CRM</span>
+              <span className="text-[10px] mt-1">{lang === 'my' ? 'ဝယ်သူများ' : 'CRM'}</span>
             </button>
 
             <button

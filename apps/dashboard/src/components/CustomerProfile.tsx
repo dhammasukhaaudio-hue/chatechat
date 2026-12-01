@@ -18,6 +18,7 @@ interface CustomerProfileProps {
   conversation: Conversation;
   onUpdateCustomer?: (updated: Partial<Customer>) => void;
   onRequestContact?: () => void;
+  lang?: 'my' | 'en';
 }
 
 export const CustomerProfile: React.FC<CustomerProfileProps> = ({
@@ -25,7 +26,9 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
   conversation,
   onUpdateCustomer,
   onRequestContact,
+  lang = 'my',
 }) => {
+  const isMy = lang !== 'en';
   const [isEditing, setIsEditing] = useState(false);
   const [phone, setPhone] = useState(customer?.phone || '');
   const [address, setAddress] = useState(customer?.address || '');
@@ -52,8 +55,12 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
         <div className="w-16 h-16 rounded-full bg-slate-100 text-slate-700 flex items-center justify-center font-bold text-xl mx-auto mb-3 border border-slate-200">
           {customer?.name ? customer.name.slice(0, 2).toUpperCase() : 'CU'}
         </div>
-        <h3 className="text-base font-bold text-slate-900">{customer?.name || 'ဧည့်သည်ဝယ်သူ'}</h3>
-        <p className="text-xs text-slate-500 mt-0.5">{phone || 'ဖုန်းနံပါတ် မသိရှိသေးပါ'}</p>
+        <h3 className="text-base font-bold text-slate-900">
+          {customer?.name || (isMy ? 'ဧည့်သည်ဝယ်သူ' : 'Guest Customer')}
+        </h3>
+        <p className="text-xs text-slate-500 mt-0.5">
+          {phone || (isMy ? 'ဖုန်းနံပါတ် မသိရှိသေးပါ' : 'No phone number')}
+        </p>
 
         {/* Current Channel */}
         <div className="mt-3 flex justify-center">
@@ -65,7 +72,7 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
       <div className="space-y-3">
         <div className="flex items-center justify-between">
           <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
-            ဆက်သွယ်ရန် အချက်အလက်
+            {isMy ? 'ဆက်သွယ်ရန် အချက်အလက်' : 'Contact Information'}
           </h4>
           <button
             onClick={() => (isEditing ? handleSave() : setIsEditing(true))}
@@ -74,12 +81,12 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
             {isEditing ? (
               <>
                 <Check size={13} />
-                <span>သိမ်းမည်</span>
+                <span>{isMy ? 'သိမ်းမည်' : 'Save'}</span>
               </>
             ) : (
               <>
                 <Edit2 size={12} />
-                <span>ပြင်မည်</span>
+                <span>{isMy ? 'ပြင်မည်' : 'Edit'}</span>
               </>
             )}
           </button>
@@ -88,7 +95,9 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
         {isEditing ? (
           <div className="space-y-2 text-xs bg-slate-50 p-3 rounded-xl border border-slate-200">
             <div>
-              <label className="block text-[11px] text-slate-500 mb-1">ဖုန်းနံပါတ်</label>
+              <label className="block text-[11px] text-slate-500 mb-1">
+                {isMy ? 'ဖုန်းနံပါတ်' : 'Phone Number'}
+              </label>
               <input
                 type="text"
                 value={phone}
@@ -98,21 +107,25 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
               />
             </div>
             <div>
-              <label className="block text-[11px] text-slate-500 mb-1">မြို့/မြို့နယ်</label>
+              <label className="block text-[11px] text-slate-500 mb-1">
+                {isMy ? 'မြို့/မြို့နယ်' : 'City / Township'}
+              </label>
               <input
                 type="text"
                 value={city}
                 onChange={(e) => setCity(e.target.value)}
-                placeholder="ရန်ကုန်၊ စမ်းချောင်း"
+                placeholder={isMy ? 'ရန်ကုန်၊ စမ်းချောင်း' : 'Yangon, Sanchaung'}
                 className="w-full p-2 bg-white border border-slate-300 rounded-lg text-xs"
               />
             </div>
             <div>
-              <label className="block text-[11px] text-slate-500 mb-1">ပို့ဆောင်မည့် လိပ်စာအပြည့်အစုံ</label>
+              <label className="block text-[11px] text-slate-500 mb-1">
+                {isMy ? 'ပို့ဆောင်မည့် လိပ်စာအပြည့်အစုံ' : 'Full Delivery Address'}
+              </label>
               <textarea
                 value={address}
                 onChange={(e) => setAddress(e.target.value)}
-                placeholder="အမှတ်၊ လမ်း၊ ရပ်ကွက်"
+                placeholder={isMy ? 'အမှတ်၊ လမ်း၊ ရပ်ကွက်' : 'House No., Street, Ward'}
                 rows={2}
                 className="w-full p-2 bg-white border border-slate-300 rounded-lg text-xs"
               />
@@ -124,7 +137,9 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
               <Phone size={15} className="text-slate-400 flex-shrink-0" />
               <span className="font-medium font-mono">
                 {phone || (
-                  <span className="text-slate-400 italic">ဖုန်းနံပါတ် မသိရှိသေးပါ</span>
+                  <span className="text-slate-400 italic">
+                    {isMy ? 'ဖုန်းနံပါတ် မသိရှိသေးပါ' : 'No phone number'}
+                  </span>
                 )}
               </span>
             </div>
@@ -135,7 +150,9 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
                 {address
                   ? `${address}${city ? `, ${city}` : ''}`
                   : (
-                    <span className="text-slate-400 italic">လိပ်စာ မဖြည့်ရသေးပါ</span>
+                    <span className="text-slate-400 italic">
+                      {isMy ? 'လိပ်စာ မဖြည့်ရသေးပါ' : 'No address provided'}
+                    </span>
                   )}
               </span>
             </div>
@@ -147,7 +164,7 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
                 className="w-full mt-1.5 py-1.5 px-3 bg-blue-50/80 hover:bg-blue-100/90 text-blue-700 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors border border-blue-200/60"
               >
                 <Send size={12} />
-                <span>ဖုန်း/လိပ်စာ တောင်းမည်</span>
+                <span>{isMy ? 'ဖုန်း/လိပ်စာ တောင်းမည်' : 'Request Phone / Address'}</span>
               </button>
             )}
           </div>
@@ -158,7 +175,7 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
       <div className="space-y-2">
         <h4 className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
           <Share2 size={12} />
-          <span>ချန်နယ်များ</span>
+          <span>{isMy ? 'ချန်နယ်များ' : 'Channels'}</span>
         </h4>
 
         <div className="space-y-1.5">
@@ -175,7 +192,9 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
               </div>
             ))
           ) : (
-            <div className="text-xs text-slate-400">ချန်နယ် ၁ ခု ချိတ်ဆက်ထားသည်</div>
+            <div className="text-xs text-slate-400">
+              {isMy ? 'ချန်နယ် ၁ ခု ချိတ်ဆက်ထားသည်' : '1 channel connected'}
+            </div>
           )}
         </div>
       </div>
@@ -184,19 +203,19 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
       <div className="space-y-2">
         <h4 className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
           <ShoppingBag size={12} />
-          <span>ဝယ်ယူမှု</span>
+          <span>{isMy ? 'ဝယ်ယူမှု' : 'Orders & Spending'}</span>
         </h4>
 
         <div className="grid grid-cols-2 gap-2 text-center">
           <div className="p-2.5 bg-slate-50/80 rounded-xl border border-slate-100">
-            <span className="text-[10px] text-slate-400 font-medium">အော်ဒါ</span>
+            <span className="text-[10px] text-slate-400 font-medium">{isMy ? 'အော်ဒါ' : 'Orders'}</span>
             <p className="text-sm font-bold text-slate-800 mt-0.5">
-              {customer?.totalOrders ?? 0} ခု
+              {customer?.totalOrders ?? 0}{isMy ? ' ခု' : ''}
             </p>
           </div>
 
           <div className="p-2.5 bg-slate-50/80 rounded-xl border border-slate-100">
-            <span className="text-[10px] text-slate-400 font-medium">စုစုပေါင်း</span>
+            <span className="text-[10px] text-slate-400 font-medium">{isMy ? 'စုစုပေါင်း' : 'Total Spent'}</span>
             <p className="text-xs font-bold text-blue-600 mt-0.5">
               {(customer?.totalSpentMmk ?? 0).toLocaleString()} MMK
             </p>
@@ -208,7 +227,7 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
       <div className="space-y-2">
         <h4 className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
           <Tag size={12} />
-          <span>တဂ်များ</span>
+          <span>{isMy ? 'တဂ်များ' : 'Tags'}</span>
         </h4>
 
         <div className="flex flex-wrap gap-1.5">
@@ -219,7 +238,7 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({
               </span>
             ))
           ) : (
-            <span className="text-xs text-slate-400">တဂ် မရှိသေးပါ</span>
+            <span className="text-xs text-slate-400">{isMy ? 'တဂ် မရှိသေးပါ' : 'No tags yet'}</span>
           )}
         </div>
       </div>

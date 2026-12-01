@@ -29,6 +29,7 @@ interface ConversationListProps {
     createdAt: string;
   }[];
   isSearching?: boolean;
+  lang?: 'my' | 'en';
 }
 
 export const ConversationList: React.FC<ConversationListProps> = ({
@@ -51,7 +52,9 @@ export const ConversationList: React.FC<ConversationListProps> = ({
   onLoadMore,
   searchMessageHits,
   isSearching,
+  lang = 'my',
 }) => {
+  const isMy = lang !== 'en';
   const [internalActionId, setInternalActionId] = useState<string | null>(null);
   const currentActionId = actionMenuConvId !== undefined ? actionMenuConvId : internalActionId;
   const setCurrentActionId = setActionMenuConvId || setInternalActionId;
@@ -159,33 +162,41 @@ export const ConversationList: React.FC<ConversationListProps> = ({
       <div className="p-4 border-b border-slate-200 space-y-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <h2 className="text-base font-bold text-slate-900">မက်ဆေ့ခ်ျများ</h2>
+            <h2 className="text-base font-bold text-slate-900">
+              {isMy ? 'မက်ဆေ့ခ်ျများ' : 'Messages'}
+            </h2>
             <span className="text-xs font-semibold px-2 py-0.5 bg-slate-100 text-slate-600 rounded-full">
-              {filtered.length} ခု
+              {filtered.length}{isMy ? ' ခု' : ''}
             </span>
           </div>
           <div className="flex items-center gap-1.5">
             {onClearAllChats && filtered.length > 0 && (
               <button
                 onClick={() => {
-                  if (window.confirm('စကားပြောမှတ်တမ်းအားလုံးကို ရှင်းလင်းပစ်ရန် သေချာပါသလား?')) {
+                  if (
+                    window.confirm(
+                      isMy
+                        ? 'စကားပြောမှတ်တမ်းအားလုံးကို ရှင်းလင်းပစ်ရန် သေချာပါသလား?'
+                        : 'Are you sure you want to clear all conversations?'
+                    )
+                  ) {
                     onClearAllChats();
                   }
                 }}
                 className="px-2 py-0.5 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-lg text-xs font-medium flex items-center gap-1 transition border border-rose-200/80"
-                title="Clear All Chats"
+                title={isMy ? 'အားလုံး ရှင်းလင်းမည်' : 'Clear All Chats'}
               >
                 <Trash2 size={12} />
-                <span>ရှင်းလင်းမည်</span>
+                <span>{isMy ? 'ရှင်းလင်းမည်' : 'Clear All'}</span>
               </button>
             )}
             {onSimulateTelegramMessage && (
               <button
                 onClick={onSimulateTelegramMessage}
                 className="px-2 py-0.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg text-xs font-medium flex items-center gap-1 transition border border-slate-200/80"
-                title="Test Message"
+                title={isMy ? 'စမ်းသပ် မက်ဆေ့ခ်ျ ပို့မည်' : 'Test Message'}
               >
-                <span>+ စမ်းသပ်ရန်</span>
+                <span>{isMy ? '+ စမ်းသပ်ရန်' : '+ Test'}</span>
               </button>
             )}
           </div>
@@ -198,7 +209,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="ရှာဖွေရန်..."
+            placeholder={isMy ? 'ရှာဖွေရန်...' : 'Search...'}
             className="w-full pl-9 pr-4 py-2 bg-slate-100/80 border border-transparent focus:border-blue-400/50 rounded-lg text-sm outline-none focus:ring-2 focus:ring-blue-500/20 text-slate-800 placeholder-slate-400"
           />
         </div>
@@ -206,10 +217,19 @@ export const ConversationList: React.FC<ConversationListProps> = ({
         {/* Filter Tabs */}
         <div className="flex bg-slate-100 p-1 rounded-lg text-xs font-medium text-slate-600">
           {[
-            { id: 'all', label: 'အားလုံး' },
-            { id: 'unassigned', label: 'မခွဲရသေး' },
-            { id: 'mine', label: 'ကျွန်ုပ်' },
-            { id: 'resolved', label: resolvedCount > 0 ? `ပြီးစီးပြီ (${resolvedCount})` : 'ပြီးစီးပြီ' },
+            { id: 'all', label: isMy ? 'အားလုံး' : 'All' },
+            { id: 'unassigned', label: isMy ? 'မခွဲရသေး' : 'Unassigned' },
+            { id: 'mine', label: isMy ? 'ကျွန်ုပ်' : 'Mine' },
+            {
+              id: 'resolved',
+              label: isMy
+                ? resolvedCount > 0
+                  ? `ပြီးစီးပြီ (${resolvedCount})`
+                  : 'ပြီးစီးပြီ'
+                : resolvedCount > 0
+                ? `Resolved (${resolvedCount})`
+                : 'Resolved',
+            },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -231,8 +251,12 @@ export const ConversationList: React.FC<ConversationListProps> = ({
         {filtered.length === 0 ? (
           <div className="p-8 text-center text-slate-400 text-sm">
             {activeFilter === 'resolved'
-              ? 'ပြီးစီးပြီ မှတ်သားထားသော စကားဝိုင်းများ မရှိသေးပါ'
-              : 'မက်ဆေ့ခ်ျများ မရှိသေးပါ'}
+              ? isMy
+                ? 'ပြီးစီးပြီ မှတ်သားထားသော စကားဝိုင်းများ မရှိသေးပါ'
+                : 'No resolved conversations yet'
+              : isMy
+              ? 'မက်ဆေ့ခ်ျများ မရှိသေးပါ'
+              : 'No messages yet'}
           </div>
         ) : (
           filtered.map((conv) => {
@@ -292,7 +316,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between mb-0.5">
                     <h3 className="text-sm font-semibold text-slate-900 truncate">
-                      {conv.customer?.name || 'ဧည့်သည်ဝယ်သူ'}
+                      {conv.customer?.name || (isMy ? 'ဧည့်သည်ဝယ်သူ' : 'Guest Customer')}
                     </h3>
                     <span suppressHydrationWarning className="text-[11px] text-slate-400 flex-shrink-0">
                       {formatTime(conv.lastMessageAt)}
@@ -300,7 +324,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                   </div>
 
                   <p className="text-xs text-slate-500 truncate leading-relaxed">
-                    {conv.lastMessageSnippet || 'စကားပြောဆိုမှု မရှိသေးပါ'}
+                    {conv.lastMessageSnippet || (isMy ? 'စကားပြောဆိုမှု မရှိသေးပါ' : 'No messages yet')}
                   </p>
 
                   {/* Status Badges */}
@@ -308,18 +332,18 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                     {isResolved && (
                       <span className="inline-flex items-center gap-1 text-[10px] font-semibold bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded border border-emerald-200">
                         <CheckCircle2 size={11} />
-                        ပြီးစီးပြီ
+                        {isMy ? 'ပြီးစီးပြီ' : 'Resolved'}
                       </span>
                     )}
                     {isBot ? (
                       <span className="inline-flex items-center gap-1 text-[10px] font-medium bg-amber-50 text-amber-700 px-1.5 py-0.5 rounded border border-amber-200/60">
                         <Bot size={11} />
-                        AI လက်ထောက်
+                        {isMy ? 'AI လက်ထောက်' : 'AI Bot'}
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1 text-[10px] font-medium bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded border border-emerald-200/60">
                         <UserCheck size={11} />
-                        အေးဂျင့်ကိုင်တွယ်
+                        {isMy ? 'အေးဂျင့်ကိုင်တွယ်' : 'Agent Active'}
                       </span>
                     )}
 
@@ -352,7 +376,13 @@ export const ConversationList: React.FC<ConversationListProps> = ({
               disabled={isLoadingMore}
               className="w-full py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition disabled:opacity-50"
             >
-              {isLoadingMore ? 'ဖတ်နေသည်...' : 'နောက်ထပ် Chat များ ထပ်ဖတ်မည်'}
+              {isLoadingMore
+                ? isMy
+                  ? 'ဖတ်နေသည်...'
+                  : 'Loading...'
+                : isMy
+                ? 'နောက်ထပ် Chat များ ထပ်ဖတ်မည်'
+                : 'Load More Chats'}
             </button>
           </div>
         )}
@@ -361,8 +391,10 @@ export const ConversationList: React.FC<ConversationListProps> = ({
         {searchQuery.trim().length >= 2 && (isSearching || (searchMessageHits && searchMessageHits.length > 0)) && (
           <div className="bg-slate-50/80 border-t border-slate-200 p-2.5 space-y-1.5">
             <div className="px-1.5 flex items-center justify-between text-[11px] font-bold text-slate-500">
-              <span>🔍 မက်ဆေ့ခ်ျ ရှာဖွေမှုရလဒ်များ</span>
-              {isSearching && <span className="text-blue-600 animate-pulse">ရှာနေသည်...</span>}
+              <span>{isMy ? '🔍 မက်ဆေ့ခ်ျ ရှာဖွေမှုရလဒ်များ' : '🔍 Message Search Results'}</span>
+              {isSearching && (
+                <span className="text-blue-600 animate-pulse">{isMy ? 'ရှာနေသည်...' : 'Searching...'}</span>
+              )}
             </div>
             {(searchMessageHits || []).map((hit) => (
               <button
@@ -395,7 +427,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
               <div className="flex items-center gap-2 min-w-0">
                 <ChannelBadge channel={actionMenuConv.channelType} showLabel={false} />
                 <span className="font-bold text-sm text-slate-900 truncate">
-                  {actionMenuConv.customer?.name || 'ဧည့်သည်ဝယ်သူ'}
+                  {actionMenuConv.customer?.name || (isMy ? 'ဧည့်သည်ဝယ်သူ' : 'Guest Customer')}
                 </span>
               </div>
               <button
@@ -423,10 +455,12 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                       <CheckCircle2 size={20} className="text-emerald-600 shrink-0" />
                       <div>
                         <div className="text-sm font-bold text-emerald-900">
-                          ပြီးစီးပြီ (Mark as Done)
+                          {isMy ? 'ပြီးစီးပြီ (Mark as Done)' : 'Mark as Resolved'}
                         </div>
                         <div className="text-[11px] text-emerald-700">
-                          All chat မှ ဖျောက်ပြီး ပြီးစီးပြီ စာရင်းထဲ ထည့်မည်
+                          {isMy
+                            ? 'All chat မှ ဖျောက်ပြီး ပြီးစီးပြီ စာရင်းထဲ ထည့်မည်'
+                            : 'Move conversation from Active Inbox to Resolved'}
                         </div>
                       </div>
                     </button>
@@ -442,10 +476,12 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                       <RotateCcw size={20} className="text-blue-600 shrink-0" />
                       <div>
                         <div className="text-sm font-bold text-blue-900">
-                          All Chat ထဲ ပြန်ထည့်မည်
+                          {isMy ? 'All Chat ထဲ ပြန်ထည့်မည်' : 'Reopen Conversation'}
                         </div>
                         <div className="text-[11px] text-blue-700">
-                          ပြီးစီးပြီ စာရင်းမှ Active Inbox သို့ ပြန်ပြောင်းမည်
+                          {isMy
+                            ? 'ပြီးစီးပြီ စာရင်းမှ Active Inbox သို့ ပြန်ပြောင်းမည်'
+                            : 'Move from Resolved back to Active Inbox'}
                         </div>
                       </div>
                     </button>
@@ -459,10 +495,10 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                     <Trash2 size={20} className="text-rose-600 shrink-0" />
                     <div>
                       <div className="text-sm font-bold text-rose-900">
-                        ဖျက်မည် (Delete Chat)
+                        {isMy ? 'ဖျက်မည် (Delete Chat)' : 'Delete Chat'}
                       </div>
                       <div className="text-[11px] text-rose-700">
-                        ဤစကားပြောမှတ်တမ်းကို ဖျက်သိမ်းမည်
+                        {isMy ? 'ဤစကားပြောမှတ်တမ်းကို ဖျက်သိမ်းမည်' : 'Permanently delete this conversation'}
                       </div>
                     </div>
                   </button>
@@ -472,16 +508,28 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                     onClick={() => setCurrentActionId(null)}
                     className="w-full py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition"
                   >
-                    ပယ်ဖျက်မည်
+                    {isMy ? 'ပယ်ဖျက်မည်' : 'Cancel'}
                   </button>
                 </>
               ) : (
                 <div className="p-2 space-y-3">
                   <p className="text-xs sm:text-sm text-slate-700 font-medium text-center leading-relaxed">
-                    <span className="font-bold text-slate-900">
-                      {actionMenuConv.customer?.name || 'ဤဝယ်သူ'}
-                    </span>{' '}
-                    ၏ စကားပြောမှတ်တမ်းကို အပြီးဖျက်ရန် သေချာပါသလား?
+                    {isMy ? (
+                      <>
+                        <span className="font-bold text-slate-900">
+                          {actionMenuConv.customer?.name || 'ဤဝယ်သူ'}
+                        </span>{' '}
+                        ၏ စကားပြောမှတ်တမ်းကို အပြီးဖျက်ရန် သေချာပါသလား?
+                      </>
+                    ) : (
+                      <>
+                        Delete chat history with{' '}
+                        <span className="font-bold text-slate-900">
+                          {actionMenuConv.customer?.name || 'this customer'}
+                        </span>
+                        ?
+                      </>
+                    )}
                   </p>
                   <div className="flex items-center gap-2">
                     <button
@@ -489,7 +537,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                       onClick={() => setConfirmDelete(false)}
                       className="flex-1 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition"
                     >
-                      မဖျက်တော့ပါ
+                      {isMy ? 'မဖျက်တော့ပါ' : 'Cancel'}
                     </button>
                     <button
                       type="button"
@@ -499,7 +547,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                       }}
                       className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition"
                     >
-                      ဟုတ်ကဲ့၊ ဖျက်မည်
+                      {isMy ? 'ဟုတ်ကဲ့၊ ဖျက်မည်' : 'Yes, Delete'}
                     </button>
                   </div>
                 </div>

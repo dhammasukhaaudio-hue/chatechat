@@ -216,7 +216,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
           <div className="px-4 py-2.5 bg-blue-50 border-b border-blue-200 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-bold text-blue-900 flex items-center gap-1.5">
               <CheckSquare size={14} />
-              <span>{selectedIds.length} ဦး ရွေးချယ်ထားသည်</span>
+              <span>{isMy ? `${selectedIds.length} ဦး ရွေးချယ်ထားသည်` : `${selectedIds.length} selected`}</span>
             </span>
             <div className="flex items-center gap-1.5 flex-wrap">
               {['VIP', 'Wholesale', 'KPay Regular'].map((tag) => (
@@ -234,7 +234,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 type="text"
                 value={bulkTagInput}
                 onChange={(e) => setBulkTagInput(e.target.value)}
-                placeholder="Tag အသစ်..."
+                placeholder={isMy ? 'Tag အသစ်...' : 'New tag...'}
                 className="px-2 py-1 bg-white border border-blue-200 rounded-lg text-xs w-28"
               />
               <button
@@ -244,7 +244,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 className="px-2.5 py-1 rounded-lg bg-blue-600 text-white font-semibold disabled:opacity-50 flex items-center gap-1"
               >
                 <Tag size={12} />
-                <span>ထည့်မည်</span>
+                <span>{isMy ? 'ထည့်မည်' : 'Add'}</span>
               </button>
             </div>
           </div>
@@ -319,7 +319,9 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                         {c.name ? c.name.slice(0, 2).toUpperCase() : 'CU'}
                       </div>
                       <div>
-                        <div className="font-semibold text-slate-900">{c.name || 'ဧည့်သည်ဝယ်သူ'}</div>
+                        <div className="font-semibold text-slate-900">
+                          {c.name || (isMy ? 'ဧည့်သည်ဝယ်သူ' : 'Guest Customer')}
+                        </div>
                         <div className="flex gap-1 mt-0.5 flex-wrap">
                           {(Array.isArray(c.tags) ? c.tags : []).map((t) => (
                             <span key={t} className="text-[10px] bg-slate-100 text-slate-600 px-1.5 py-0.2 rounded">
@@ -372,8 +374,12 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
               <div className="w-16 h-16 rounded-full bg-blue-100 text-blue-700 font-bold text-xl flex items-center justify-center mx-auto mb-3">
                 {selectedCustomer.name ? selectedCustomer.name.slice(0, 2).toUpperCase() : 'CU'}
               </div>
-              <h2 className="text-base font-bold text-slate-900">{selectedCustomer.name || 'ဧည့်သည်ဝယ်သူ'}</h2>
-              <p className="text-xs text-slate-500 mt-0.5">{selectedCustomer.phone || 'ဖုန်းနံပါတ် မရှိပါ'}</p>
+              <h2 className="text-base font-bold text-slate-900">
+                {selectedCustomer.name || (isMy ? 'ဧည့်သည်ဝယ်သူ' : 'Guest Customer')}
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {selectedCustomer.phone || (isMy ? 'ဖုန်းနံပါတ် မရှိပါ' : 'No phone number')}
+              </p>
             </div>
 
             <div className="space-y-3 text-xs">
@@ -382,14 +388,16 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
               </h3>
               <div className="flex items-center gap-2.5 text-slate-700">
                 <Phone size={14} className="text-slate-400" />
-                <span>{selectedCustomer.phone || 'ဖုန်းနံပါတ် မရှိပါ'}</span>
+                <span>{selectedCustomer.phone || (isMy ? 'ဖုန်းနံပါတ် မရှိပါ' : 'No phone number')}</span>
               </div>
               <div className="flex items-start gap-2.5 text-slate-700">
                 <MapPin size={14} className="text-slate-400 mt-0.5" />
                 <span className="leading-relaxed">
                   {selectedCustomer.address
                     ? `${selectedCustomer.address}${selectedCustomer.city ? `, ${selectedCustomer.city}` : ''}`
-                    : 'လိပ်စာ မဖြည့်ရသေးပါ'}
+                    : isMy
+                    ? 'လိပ်စာ မဖြည့်ရသေးပါ'
+                    : 'No address provided'}
                 </span>
               </div>
             </div>
@@ -401,7 +409,9 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
               <div className="grid grid-cols-2 gap-2 text-center">
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
                   <span className="text-[11px] text-slate-500">{isMy ? 'အော်ဒါ' : 'Orders'}</span>
-                  <p className="text-base font-bold text-slate-800 mt-0.5">{selectedCustomer.totalOrders ?? 0} ခု</p>
+                  <p className="text-base font-bold text-slate-800 mt-0.5">
+                    {selectedCustomer.totalOrders ?? 0}{isMy ? ' ခု' : ''}
+                  </p>
                 </div>
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
                   <span className="text-[11px] text-slate-500">{isMy ? 'သုံးစွဲငွေ' : 'Total Spent'}</span>
@@ -442,7 +452,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                   onClick={() => setSelectedCustomer(null)}
                   className="px-3 py-1 bg-slate-100 hover:bg-slate-200 rounded-lg text-xs font-bold text-slate-700"
                 >
-                  ✕ ပိတ်မည်
+                  {isMy ? '✕ ပိတ်မည်' : '✕ Close'}
                 </button>
               </div>
 
@@ -450,8 +460,12 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 <div className="w-14 h-14 rounded-full bg-blue-100 text-blue-700 font-bold text-lg flex items-center justify-center mx-auto mb-2">
                   {selectedCustomer.name ? selectedCustomer.name.slice(0, 2).toUpperCase() : 'CU'}
                 </div>
-                <h2 className="text-base font-bold text-slate-900">{selectedCustomer.name || 'ဧည့်သည်ဝယ်သူ'}</h2>
-                <p className="text-xs text-slate-500 mt-0.5">{selectedCustomer.phone || 'ဖုန်းနံပါတ် မရှိပါ'}</p>
+                <h2 className="text-base font-bold text-slate-900">
+                  {selectedCustomer.name || (isMy ? 'ဧည့်သည်ဝယ်သူ' : 'Guest Customer')}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {selectedCustomer.phone || (isMy ? 'ဖုန်းနံပါတ် မရှိပါ' : 'No phone number')}
+                </p>
               </div>
 
               <div className="space-y-2 text-xs">
@@ -460,14 +474,16 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 </h3>
                 <div className="flex items-center gap-2.5 text-slate-700">
                   <Phone size={14} className="text-slate-400" />
-                  <span>{selectedCustomer.phone || 'ဖုန်းနံပါတ် မရှိပါ'}</span>
+                  <span>{selectedCustomer.phone || (isMy ? 'ဖုန်းနံပါတ် မရှိပါ' : 'No phone number')}</span>
                 </div>
                 <div className="flex items-start gap-2.5 text-slate-700">
                   <MapPin size={14} className="text-slate-400 mt-0.5" />
                   <span className="leading-relaxed">
                     {selectedCustomer.address
                       ? `${selectedCustomer.address}${selectedCustomer.city ? `, ${selectedCustomer.city}` : ''}`
-                      : 'လိပ်စာ မဖြည့်ရသေးပါ'}
+                      : isMy
+                      ? 'လိပ်စာ မဖြည့်ရသေးပါ'
+                      : 'No address provided'}
                   </span>
                 </div>
               </div>
@@ -479,7 +495,9 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 <div className="grid grid-cols-2 gap-2 text-center">
                   <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
                     <span className="text-[11px] text-slate-500">{isMy ? 'အော်ဒါ' : 'Orders'}</span>
-                    <p className="text-base font-bold text-slate-800 mt-0.5">{selectedCustomer.totalOrders ?? 0} ခု</p>
+                    <p className="text-base font-bold text-slate-800 mt-0.5">
+                      {selectedCustomer.totalOrders ?? 0}{isMy ? ' ခု' : ''}
+                    </p>
                   </div>
                   <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
                     <span className="text-[11px] text-slate-500">{isMy ? 'သုံးစွဲငွေ' : 'Total Spent'}</span>

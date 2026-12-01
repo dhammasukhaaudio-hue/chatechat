@@ -54,6 +54,7 @@ interface ChatAreaProps {
   onTypingChange?: (isTyping: boolean) => void;
   onCreateCanned?: (item: { shortcut: string; title: string; content: string }) => Promise<void>;
   onDeleteCanned?: (id: string) => Promise<void>;
+  lang?: 'my' | 'en';
 }
 
 const renderFormattedContent = (content: any, isCustomer: boolean, isBot: boolean) => {
@@ -121,7 +122,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onTypingChange,
   onCreateCanned,
   onDeleteCanned,
+  lang = 'my',
 }) => {
+  const isMy = lang !== 'en';
   const [inputText, setInputText] = useState('');
   const [isInternalNote, setIsInternalNote] = useState(false);
   const [showCannedDrawer, setShowCannedDrawer] = useState(false);
@@ -298,7 +301,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       setActionMenuMsg(null);
       setConfirmDeleteMsg(false);
     } catch (err: any) {
-      setActionMenuError(err?.message || 'မက်ဆေ့ခ်ျ ဖျက်သိမ်းမှု မအောင်မြင်ပါ');
+      setActionMenuError(
+        err?.message || (isMy ? 'မက်ဆေ့ခ်ျ ဖျက်သိမ်းမှု မအောင်မြင်ပါ' : 'Failed to delete message')
+      );
     } finally {
       setIsDeletingMsg(false);
     }
@@ -322,7 +327,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       setForwardMsg(null);
       setForwardSearch('');
     } catch (err: any) {
-      setForwardError(err?.message || 'မက်ဆေ့ခ်ျ ဆင့်ပို့မှု မအောင်မြင်ပါ');
+      setForwardError(
+        err?.message || (isMy ? 'မက်ဆေ့ခ်ျ ဆင့်ပို့မှု မအောင်မြင်ပါ' : 'Failed to forward message')
+      );
     } finally {
       setForwardingConvId(null);
     }
@@ -414,7 +421,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     const file = e.target.files?.[0];
     if (file) {
       if (file.size > 15 * 1024 * 1024) {
-        setMediaError('ဖိုင်အရွယ်အစား 15MB ထက် မကျော်ရပါ');
+        setMediaError(isMy ? 'ဖိုင်အရွယ်အစား 15MB ထက် မကျော်ရပါ' : 'File size must not exceed 15MB');
       } else {
         setMediaError(null);
         setPendingFile(file);
@@ -432,7 +439,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       setPendingFile(null);
       setInputText('');
     } catch (err: any) {
-      setMediaError(err?.message || 'ဖိုင်ပေးပို့မှု မအောင်မြင်ပါ');
+      setMediaError(err?.message || (isMy ? 'ဖိုင်ပေးပို့မှု မအောင်မြင်ပါ' : 'Failed to send file'));
     } finally {
       setIsUploadingMedia(false);
     }
@@ -441,7 +448,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const startVoiceRecording = async () => {
     setMediaError(null);
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setMediaError('ဤ Browser/Device တွင် အသံသွင်းခြင်း မပံ့ပိုးပါ');
+      setMediaError(
+        isMy
+          ? 'ဤ Browser/Device တွင် အသံသွင်းခြင်း မပံ့ပိုးပါ'
+          : 'Voice recording is not supported on this browser/device'
+      );
       return;
     }
 
@@ -490,7 +501,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           try {
             await onSendMedia(voiceFile, '');
           } catch (err: any) {
-            setMediaError(err?.message || 'အသံဖိုင် ပေးပို့၍မရပါ');
+            setMediaError(err?.message || (isMy ? 'အသံဖိုင် ပေးပို့၍မရပါ' : 'Failed to send voice message'));
           } finally {
             setIsUploadingMedia(false);
           }
@@ -505,7 +516,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         setRecordingSeconds((s) => s + 1);
       }, 1000);
     } catch {
-      setMediaError('မိုက်ခရိုဖုန်း ခွင့်ပြုချက် (Mic Permission) ပေးရန် လိုအပ်ပါသည်');
+      setMediaError(
+        isMy
+          ? 'မိုက်ခရိုဖုန်း ခွင့်ပြုချက် (Mic Permission) ပေးရန် လိုအပ်ပါသည်'
+          : 'Microphone permission is required'
+      );
     }
   };
 
@@ -533,13 +548,15 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             className="absolute top-4 left-4 p-2 text-slate-700 hover:text-slate-900 bg-white/80 backdrop-blur-xs shadow-xs rounded-xl lg:hidden flex items-center gap-1.5 text-xs font-bold border border-slate-200"
           >
             <ArrowLeft size={16} />
-            <span>မက်ဆေ့ခ်ျများ</span>
+            <span>{isMy ? 'မက်ဆေ့ခ်ျများ' : 'Messages'}</span>
           </button>
         )}
         <div className="mb-4">
           <ChateChatLogo size="xl" showText={false} />
         </div>
-        <h3 className="text-sm font-semibold text-slate-700">စကားဝိုင်းတစ်ခု ရွေးချယ်ပါ</h3>
+        <h3 className="text-sm font-semibold text-slate-700">
+          {isMy ? 'စကားဝိုင်းတစ်ခု ရွေးချယ်ပါ' : 'Select a conversation'}
+        </h3>
       </div>
     );
   }
@@ -585,7 +602,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         setInputText('');
         setIsInternalNote(false);
       } catch (err: any) {
-        setMediaError(err?.message || 'မက်ဆေ့ခ်ျ ပြင်ဆင်မှု မအောင်မြင်ပါ');
+        setMediaError(err?.message || (isMy ? 'မက်ဆေ့ခ်ျ ပြင်ဆင်မှု မအောင်မြင်ပါ' : 'Failed to edit message'));
       } finally {
         setIsSavingEdit(false);
       }
@@ -625,7 +642,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       {showCopyToast && (
         <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 text-white px-3.5 py-1.5 rounded-full text-xs font-medium shadow-lg flex items-center gap-1.5 pointer-events-none animate-in fade-in duration-150">
           <Check size={14} className="text-emerald-400" />
-          <span>စာသား ကူးယူပြီးပါပြီ</span>
+          <span>{isMy ? 'စာသား ကူးယူပြီးပါပြီ' : 'Text copied'}</span>
         </div>
       )}
 
@@ -671,7 +688,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             <button
               onClick={onBack}
               className="p-1 -ml-1 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg lg:hidden transition shrink-0"
-              title="စာရင်းသို့ ပြန်သွားမည်"
+              title={isMy ? 'စာရင်းသို့ ပြန်သွားမည်' : 'Back to Inbox'}
             >
               <ArrowLeft size={18} />
             </button>
@@ -685,14 +702,14 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           <div className="min-w-0 flex-1 truncate">
             <div className="flex items-center gap-1 sm:gap-1.5 truncate">
               <h2 className="text-xs sm:text-sm font-bold text-slate-900 leading-tight truncate">
-                {conversation.customer?.name || 'ဧည့်သည်ဝယ်သူ'}
+                {conversation.customer?.name || (isMy ? 'ဧည့်သည်ဝယ်သူ' : 'Guest Customer')}
               </h2>
               <div className="shrink-0">
                 <ChannelBadge channel={conversation.channelType} showLabel={false} />
               </div>
             </div>
             <p className="text-[10px] sm:text-xs text-slate-500 mt-0.5 truncate">
-              {conversation.customer?.phone || 'ဖုန်းနံပါတ် မဖြည့်ရသေးပါ'}
+              {conversation.customer?.phone || (isMy ? 'ဖုန်းနံပါတ် မဖြည့်ရသေးပါ' : 'No phone number')}
             </p>
           </div>
         </div>
@@ -702,7 +719,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             <button
               onClick={onToggleProfile}
               className="p-1 sm:p-1.5 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg xl:hidden transition shrink-0"
-              title="ဝယ်သူမှတ်တမ်း (CRM Profile)"
+              title={isMy ? 'ဝယ်သူမှတ်တမ်း (CRM Profile)' : 'Customer Profile'}
             >
               <Info size={16} />
             </button>
@@ -714,12 +731,14 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               className="px-2 sm:px-3 py-1 sm:py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] sm:text-xs font-semibold flex items-center gap-1 shadow-xs transition-colors shrink-0"
             >
               <UserCheck size={13} />
-              <span>လက်ခံမည်</span>
+              <span>{isMy ? 'လက်ခံမည်' : 'Take Over'}</span>
             </button>
           ) : (
             <span className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-1 rounded-md text-[11px] sm:text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 truncate shrink-0">
               <UserCheck size={13} className="shrink-0" />
-              <span className="truncate max-w-[55px] sm:max-w-none">{conversation.assignedAgent?.name || 'အေးဂျင့်'}</span>
+              <span className="truncate max-w-[55px] sm:max-w-none">
+                {conversation.assignedAgent?.name || (isMy ? 'အေးဂျင့်' : 'Agent')}
+              </span>
             </span>
           )}
 
@@ -728,7 +747,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             className="px-2 sm:px-3 py-1 sm:py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center gap-1 transition-colors shrink-0"
           >
             <FileCheck size={13} />
-            <span>ပြီးစီး</span>
+            <span>{isMy ? 'ပြီးစီး' : 'Resolve'}</span>
           </button>
         </div>
       </header>
@@ -744,14 +763,22 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-slate-200 hover:bg-slate-100 text-slate-600 text-xs font-semibold shadow-2xs disabled:opacity-50"
             >
               {isLoadingOlder ? <Loader2 size={13} className="animate-spin" /> : <ChevronUp size={13} />}
-              <span>{isLoadingOlder ? 'ဖတ်နေသည်...' : 'စာဟောင်းများ ထပ်ဖတ်မည်'}</span>
+              <span>
+                {isLoadingOlder
+                  ? isMy
+                    ? 'ဖတ်နေသည်...'
+                    : 'Loading...'
+                  : isMy
+                  ? 'စာဟောင်းများ ထပ်ဖတ်မည်'
+                  : 'Load Older Messages'}
+              </span>
             </button>
           </div>
         )}
 
         {messages.length === 0 ? (
           <div className="text-center text-slate-400 text-sm py-12">
-            မက်ဆေ့ခ်ျမှတ်တမ်း မရှိသေးပါ
+            {isMy ? 'မက်ဆေ့ခ်ျမှတ်တမ်း မရှိသေးပါ' : 'No messages yet'}
           </div>
         ) : (
           messages.map((msg) => {
@@ -801,9 +828,13 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     <div className="flex-1 min-w-0">
                       <div className="font-bold flex items-center justify-between gap-1.5 mb-1">
                         <div className="flex items-center gap-1.5">
-                          <span>အတွင်းမှတ်ချက်</span>
+                          <span>{isMy ? 'အတွင်းမှတ်ချက်' : 'Internal Note'}</span>
                           <span className="text-[10px] text-amber-700 font-normal">• {msg.senderName}</span>
-                          {isEdited && <span className="text-[10px] text-amber-600 font-normal">(ပြင်ဆင်ပြီး)</span>}
+                          {isEdited && (
+                            <span className="text-[10px] text-amber-600 font-normal">
+                              {isMy ? '(ပြင်ဆင်ပြီး)' : '(edited)'}
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-1">
                           {msg.content && (
@@ -811,17 +842,17 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                               type="button"
                               onClick={() => handleCopyText(msg.id, msg.content)}
                               className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-amber-700 hover:bg-amber-100 transition"
-                              title="ကူးယူမည်"
+                              title={isMy ? 'ကူးယူမည်' : 'Copy'}
                             >
                               {isCopied ? <Check size={11} className="text-emerald-600" /> : <Copy size={11} />}
-                              <span>{isCopied ? 'ကူးယူပြီး' : 'ကူးယူ'}</span>
+                              <span>{isCopied ? (isMy ? 'ကူးယူပြီး' : 'Copied') : isMy ? 'ကူးယူ' : 'Copy'}</span>
                             </button>
                           )}
                           <button
                             type="button"
                             onClick={() => openMessageMenu(msg)}
                             className="p-0.5 rounded text-amber-700 hover:bg-amber-100 transition"
-                            title="ရွေးချယ်စရာများ"
+                            title={isMy ? 'ရွေးချယ်စရာများ' : 'Actions'}
                           >
                             <MoreHorizontal size={13} />
                           </button>
@@ -857,7 +888,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       minute: '2-digit',
                     })}
                   </span>
-                  {isEdited && <span className="text-[10px] italic text-slate-400">(ပြင်ဆင်ပြီး)</span>}
+                  {isEdited && (
+                    <span className="text-[10px] italic text-slate-400">
+                      {isMy ? '(ပြင်ဆင်ပြီး)' : '(edited)'}
+                    </span>
+                  )}
                 </div>
 
                 <div
@@ -895,7 +930,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                         type="button"
                         onClick={() => setLightboxUrl(resolvedMediaUrl)}
                         className="absolute bottom-1.5 right-1.5 p-1 rounded-md bg-black/55 text-white opacity-80 hover:opacity-100"
-                        title="ပုံချဲ့ကြည့်မည်"
+                        title={isMy ? 'ပုံချဲ့ကြည့်မည်' : 'Zoom'}
                       >
                         <ZoomIn size={13} />
                       </button>
@@ -953,14 +988,24 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       )}
                       <span>
                         {msg.status === 'sending'
-                          ? 'ပေးပို့နေသည်...'
+                          ? isMy
+                            ? 'ပေးပို့နေသည်...'
+                            : 'Sending...'
                           : msg.status === 'failed'
-                          ? 'မအောင်မြင်ပါ'
+                          ? isMy
+                            ? 'မအောင်မြင်ပါ'
+                            : 'Failed'
                           : msg.readAt || msg.status === 'read'
-                          ? 'ဖတ်ပြီး'
+                          ? isMy
+                            ? 'ဖတ်ပြီး'
+                            : 'Read'
                           : msg.status === 'delivered'
-                          ? 'ရောက်ရှိပြီး'
-                          : 'ပေးပို့ပြီး'}
+                          ? isMy
+                            ? 'ရောက်ရှိပြီး'
+                            : 'Delivered'
+                          : isMy
+                          ? 'ပေးပို့ပြီး'
+                          : 'Sent'}
                       </span>
                     </span>
                   )}
@@ -973,10 +1018,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                           ? 'text-emerald-600 bg-emerald-50 font-semibold'
                           : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 active:bg-slate-200'
                       }`}
-                      title="စာသား ကူးယူမည်"
+                      title={isMy ? 'စာသား ကူးယူမည်' : 'Copy text'}
                     >
                       {isCopied ? <Check size={11} /> : <Copy size={11} />}
-                      <span>{isCopied ? 'ကူးယူပြီး' : 'ကူးယူ'}</span>
+                      <span>{isCopied ? (isMy ? 'ကူးယူပြီး' : 'Copied') : isMy ? 'ကူးယူ' : 'Copy'}</span>
                     </button>
                   )}
                   <button
@@ -1004,7 +1049,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '0.3s' }} />
           </span>
           <span className="font-medium">
-            {typingAgents.join(', ')} စာရိုက်နေသည်...
+            {isMy ? `${typingAgents.join(', ')} စာရိုက်နေသည်...` : `${typingAgents.join(', ')} is typing...`}
           </span>
         </div>
       )}
@@ -1021,6 +1066,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           onCreateCanned={onCreateCanned}
           onDeleteCanned={onDeleteCanned}
           onClose={() => setShowCannedDrawer(false)}
+          lang={lang}
         />
       )}
 
@@ -1075,7 +1121,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-rose-50 border border-rose-200">
             <div className="flex items-center gap-2 text-rose-700 text-xs font-bold">
               <span className="w-2.5 h-2.5 rounded-full bg-rose-600 animate-pulse" />
-              <span>အသံသွင်းနေသည်...</span>
+              <span>{isMy ? 'အသံသွင်းနေသည်...' : 'Recording...'}</span>
               <span className="font-mono text-rose-900">{formatDuration(recordingSeconds)}</span>
             </div>
             <div className="flex items-center gap-2">
@@ -1085,7 +1131,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 text-xs font-semibold flex items-center gap-1 hover:bg-slate-100"
               >
                 <Trash2 size={13} />
-                <span>ဖျက်မည်</span>
+                <span>{isMy ? 'ဖျက်မည်' : 'Cancel'}</span>
               </button>
               <button
                 type="button"
@@ -1093,7 +1139,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1 shadow-sm"
               >
                 <Square size={11} />
-                <span>ပို့မည်</span>
+                <span>{isMy ? 'ပို့မည်' : 'Send'}</span>
               </button>
             </div>
           </div>
@@ -1105,7 +1151,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 <div className="flex items-center gap-2 min-w-0">
                   <Pencil size={14} className="text-blue-600 shrink-0" />
                   <div className="min-w-0">
-                    <p className="text-[11px] font-bold text-blue-700">မက်ဆေ့ခ်ျ ပြင်ဆင်နေသည်...</p>
+                    <p className="text-[11px] font-bold text-blue-700">
+                      {isMy ? 'မက်ဆေ့ခ်ျ ပြင်ဆင်နေသည်...' : 'Editing message...'}
+                    </p>
                     <p className="text-[11px] text-slate-600 truncate">
                       {stripHtmlForPlain(editingMsg.content || '')}
                     </p>
@@ -1116,7 +1164,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   onClick={cancelEditMode}
                   disabled={isSavingEdit}
                   className="p-1 text-slate-500 hover:text-rose-600 rounded-lg shrink-0"
-                  title="ပြင်ဆင်မှု ပယ်ဖျက်မည်"
+                  title={isMy ? 'ပြင်ဆင်မှု ပယ်ဖျက်မည်' : 'Cancel edit'}
                 >
                   <X size={15} />
                 </button>
@@ -1135,7 +1183,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                         : 'text-slate-500 hover:text-slate-800'
                     }`}
                   >
-                    စာပြန်ရန်
+                    {isMy ? 'စာပြန်ရန်' : 'Reply'}
                   </button>
                   <button
                     onClick={() => setIsInternalNote(true)}
@@ -1146,7 +1194,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     }`}
                   >
                     <Lock size={11} />
-                    <span>အတွင်းမှတ်ချက်</span>
+                    <span>{isMy ? 'အတွင်းမှတ်ချက်' : 'Internal Note'}</span>
                   </button>
                 </div>
 
@@ -1155,7 +1203,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   className="flex items-center gap-0.5 text-[11px] sm:text-xs text-blue-600 hover:text-blue-700 font-medium px-1.5 py-0.5 rounded shrink-0"
                 >
                   <Zap size={12} className="text-amber-500" />
-                  <span>ဖြတ်လမ်း (/)</span>
+                  <span>{isMy ? 'ဖြတ်လမ်း (/)' : 'Quick Reply (/)'}</span>
                 </button>
               </div>
             )}
@@ -1177,12 +1225,20 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 onKeyDown={handleKeyDown}
                 placeholder={
                   editingMsg
-                    ? 'ပြင်ဆင်မည့် စာသား ရေးသားပါ... (Esc နှိပ်၍ ပယ်ဖျက်နိုင်သည်)'
+                    ? isMy
+                      ? 'ပြင်ဆင်မည့် စာသား ရေးသားပါ... (Esc နှိပ်၍ ပယ်ဖျက်နိုင်သည်)'
+                      : 'Edit message... (Press Esc to cancel)'
                     : pendingFile
-                    ? 'ပုံ/ဖိုင် နှင့်အတူ တွဲပို့မည့် စာသား (Optional)...'
+                    ? isMy
+                      ? 'ပုံ/ဖိုင် နှင့်အတူ တွဲပို့မည့် စာသား (Optional)...'
+                      : 'Add a caption for file (Optional)...'
                     : isInternalNote
-                    ? 'အတွင်းမှတ်ချက် ရေးရန်...'
-                    : 'မက်ဆေ့ခ်ျ ရေးသားပါ... (/ shortcut)'
+                    ? isMy
+                      ? 'အတွင်းမှတ်ချက် ရေးရန်...'
+                      : 'Write an internal team note...'
+                    : isMy
+                    ? 'မက်ဆေ့ခ်ျ ရေးသားပါ... (/ shortcut)'
+                    : 'Type a message... (/ shortcut)'
                 }
                 rows={2}
                 className="flex-1 min-w-0 bg-transparent border-none outline-none resize-none text-xs sm:text-sm text-slate-800 placeholder-slate-400"
@@ -1195,7 +1251,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
                       disabled={isUploadingMedia}
-                      title="ပုံ / ဖိုင် တွဲပို့ရန်"
+                      title={isMy ? 'ပုံ / ဖိုင် တွဲပို့ရန်' : 'Attach image / file'}
                       className="p-1.5 sm:p-2 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors shrink-0 disabled:opacity-40"
                     >
                       <Paperclip size={17} />
@@ -1205,7 +1261,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       type="button"
                       onClick={startVoiceRecording}
                       disabled={isUploadingMedia || !!pendingFile}
-                      title="အသံဖိုင် ပို့ရန် (Voice Message)"
+                      title={isMy ? 'အသံဖိုင် ပို့ရန် (Voice Message)' : 'Record voice message'}
                       className="p-1.5 sm:p-2 text-slate-500 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors shrink-0 disabled:opacity-40"
                     >
                       <Mic size={17} />
@@ -1216,7 +1272,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 <button
                   onClick={handleSend}
                   disabled={isUploadingMedia || isSavingEdit || (!inputText.trim() && !pendingFile)}
-                  title={editingMsg ? 'ပြင်ဆင်ချက် သိမ်းမည်' : 'ပေးပို့မည်'}
+                  title={editingMsg ? (isMy ? 'ပြင်ဆင်ချက် သိမ်းမည်' : 'Save edit') : isMy ? 'ပေးပို့မည်' : 'Send'}
                   className={`p-2 sm:p-2.5 rounded-lg text-white transition-all shrink-0 ${
                     inputText.trim() || pendingFile
                       ? editingMsg
@@ -1259,7 +1315,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/80 flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wide">
-                  {actionMenuMsg.isInternal ? 'အတွင်းမှတ်ချက်' : actionMenuMsg.senderName}
+                  {actionMenuMsg.isInternal
+                    ? isMy
+                      ? 'အတွင်းမှတ်ချက်'
+                      : 'Internal Note'
+                    : actionMenuMsg.senderName}
                 </p>
                 <p className="text-xs text-slate-800 line-clamp-2 mt-0.5 break-words">
                   {stripHtmlForPlain(actionMenuMsg.content || '') || '[Media Attachment]'}
@@ -1298,7 +1358,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-800 hover:bg-slate-100 active:bg-slate-200 transition text-left"
                 >
                   <Copy size={17} className="text-slate-600 shrink-0" />
-                  <span>ကူးယူရန် (Copy)</span>
+                  <span>{isMy ? 'ကူးယူရန် (Copy)' : 'Copy'}</span>
                 </button>
               )}
 
@@ -1309,7 +1369,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-blue-700 hover:bg-blue-50 active:bg-blue-100 transition text-left"
                 >
                   <Pencil size={17} className="text-blue-600 shrink-0" />
-                  <span>ပြင်ဆင်ရန် (Edit)</span>
+                  <span>{isMy ? 'ပြင်ဆင်ရန် (Edit)' : 'Edit'}</span>
                 </button>
               )}
 
@@ -1320,7 +1380,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-emerald-700 hover:bg-emerald-50 active:bg-emerald-100 transition text-left"
                 >
                   <Forward size={17} className="text-emerald-600 shrink-0" />
-                  <span>ဆင့်ပို့ရန် (Forward)</span>
+                  <span>{isMy ? 'ဆင့်ပို့ရန် (Forward)' : 'Forward'}</span>
                 </button>
               )}
 
@@ -1333,12 +1393,12 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-rose-600 hover:bg-rose-50 active:bg-rose-100 transition text-left"
                     >
                       <Trash2 size={17} className="text-rose-600 shrink-0" />
-                      <span>ဖျက်ရန် (Delete)</span>
+                      <span>{isMy ? 'ဖျက်ရန် (Delete)' : 'Delete'}</span>
                     </button>
                   ) : (
                     <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 space-y-2 mt-1">
                       <p className="text-xs font-bold text-rose-800">
-                        ဤမက်ဆေ့ခ်ျကို ဖျက်မည်မှာ သေချာပါသလား?
+                        {isMy ? 'ဤမက်ဆေ့ခ်ျကို ဖျက်မည်မှာ သေချာပါသလား?' : 'Delete this message?'}
                       </p>
                       <div className="flex items-center gap-2">
                         <button
@@ -1348,7 +1408,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                           className="flex-1 py-2 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-60"
                         >
                           {isDeletingMsg && <Loader2 size={13} className="animate-spin" />}
-                          <span>သေချာသည်၊ ဖျက်မည်</span>
+                          <span>{isMy ? 'သေချာသည်၊ ဖျက်မည်' : 'Yes, Delete'}</span>
                         </button>
                         <button
                           type="button"
@@ -1356,7 +1416,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                           disabled={isDeletingMsg}
                           className="py-2 px-3 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-100"
                         >
-                          မဖျက်တော့ပါ
+                          {isMy ? 'မဖျက်တော့ပါ' : 'Cancel'}
                         </button>
                       </div>
                     </div>
@@ -1385,7 +1445,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
               <div className="flex items-center gap-2">
                 <Forward size={17} className="text-emerald-600" />
-                <h3 className="text-sm font-bold text-slate-900">မက်ဆေ့ခ်ျ ဆင့်ပို့မည့် Chat ရွေးချယ်ပါ</h3>
+                <h3 className="text-sm font-bold text-slate-900">
+                  {isMy ? 'မက်ဆေ့ခ်ျ ဆင့်ပို့မည့် Chat ရွေးချယ်ပါ' : 'Forward Message To'}
+                </h3>
               </div>
               <button
                 type="button"
@@ -1410,7 +1472,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   type="text"
                   value={forwardSearch}
                   onChange={(e) => setForwardSearch(e.target.value)}
-                  placeholder="အမည် သို့မဟုတ် ဖုန်းနံပါတ်ဖြင့် ရှာရန်..."
+                  placeholder={isMy ? 'အမည် သို့မဟုတ် ဖုန်းနံပါတ်ဖြင့် ရှာရန်...' : 'Search by name or phone...'}
                   className="w-full pl-8 pr-3 py-2 text-xs bg-white border border-slate-200 rounded-xl outline-none focus:border-blue-500"
                 />
               </div>
@@ -1451,12 +1513,12 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
                             <span className="text-xs font-bold text-slate-900 truncate">
-                              {targetConv.customer?.name || 'ဧည့်သည်ဝယ်သူ'}
+                              {targetConv.customer?.name || (isMy ? 'ဧည့်သည်ဝယ်သူ' : 'Guest Customer')}
                             </span>
                             <ChannelBadge channel={targetConv.channelType} showLabel={false} />
                             {isCurrent && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 font-semibold shrink-0">
-                                လက်ရှိ Chat
+                                {isMy ? 'လက်ရှိ Chat' : 'Current'}
                               </span>
                             )}
                           </div>
@@ -1467,7 +1529,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       </div>
                       <span className="shrink-0 text-xs font-semibold text-emerald-600 flex items-center gap-1">
                         {isBusy ? <Loader2 size={14} className="animate-spin" /> : <Forward size={14} />}
-                        <span>ပို့မည်</span>
+                        <span>{isMy ? 'ပို့မည်' : 'Send'}</span>
                       </span>
                     </button>
                   );

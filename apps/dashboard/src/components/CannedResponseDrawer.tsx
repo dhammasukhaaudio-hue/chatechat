@@ -9,6 +9,7 @@ interface CannedResponseDrawerProps {
   onCreateCanned?: (item: { shortcut: string; title: string; content: string }) => Promise<void>;
   onDeleteCanned?: (id: string) => Promise<void>;
   onClose: () => void;
+  lang?: 'my' | 'en';
 }
 
 export const CannedResponseDrawer: React.FC<CannedResponseDrawerProps> = ({
@@ -18,7 +19,9 @@ export const CannedResponseDrawer: React.FC<CannedResponseDrawerProps> = ({
   onCreateCanned,
   onDeleteCanned,
   onClose,
+  lang = 'my',
 }) => {
+  const isMy = lang !== 'en';
   const [showAddForm, setShowAddForm] = useState(false);
   const [shortcut, setShortcut] = useState('');
   const [title, setTitle] = useState('');
@@ -59,7 +62,7 @@ export const CannedResponseDrawer: React.FC<CannedResponseDrawerProps> = ({
       <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs text-slate-500 font-medium">
         <span className="flex items-center gap-1.5 font-bold text-slate-700">
           <Zap size={13} className="text-amber-500" />
-          မြန်ဆန်တုံ့ပြန်မှု ဖြတ်လမ်းများ ({filtered.length})
+          {isMy ? `မြန်ဆန်တုံ့ပြန်မှု ဖြတ်လမ်းများ (${filtered.length})` : `Quick Replies (${filtered.length})`}
         </span>
         <div className="flex items-center gap-2">
           {onCreateCanned && (
@@ -69,7 +72,7 @@ export const CannedResponseDrawer: React.FC<CannedResponseDrawerProps> = ({
               className="px-2 py-1 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 font-semibold flex items-center gap-1 text-[11px]"
             >
               <Plus size={12} />
-              <span>{showAddForm ? 'ပိတ်မည်' : 'အသစ်ထည့်မည်'}</span>
+              <span>{showAddForm ? (isMy ? 'ပိတ်မည်' : 'Close') : (isMy ? 'အသစ်ထည့်မည်' : 'Add New')}</span>
             </button>
           )}
           <button type="button" onClick={onClose} className="hover:text-slate-800 p-0.5">
@@ -86,7 +89,7 @@ export const CannedResponseDrawer: React.FC<CannedResponseDrawerProps> = ({
               required
               value={shortcut}
               onChange={(e) => setShortcut(e.target.value)}
-              placeholder="Shortcut (ဥပမာ /price)"
+              placeholder={isMy ? 'Shortcut (ဥပမာ /price)' : 'Shortcut (e.g. /price)'}
               className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg font-mono text-slate-800"
             />
             <input
@@ -94,7 +97,7 @@ export const CannedResponseDrawer: React.FC<CannedResponseDrawerProps> = ({
               required
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="ခေါင်းစဉ် (ဥပမာ ဈေးနှုန်းစာရင်း)"
+              placeholder={isMy ? 'ခေါင်းစဉ် (ဥပမာ ဈေးနှုန်းစာရင်း)' : 'Title (e.g. Price List)'}
               className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-slate-800"
             />
           </div>
@@ -104,7 +107,7 @@ export const CannedResponseDrawer: React.FC<CannedResponseDrawerProps> = ({
               required
               value={content}
               onChange={(e) => setContent(e.target.value)}
-              placeholder="အမြန်ပို့မည့် စာသားအပြည့်အစုံ..."
+              placeholder={isMy ? 'အမြန်ပို့မည့် စာသားအပြည့်အစုံ...' : 'Full quick reply message...'}
               className="flex-1 px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-slate-800"
             />
             <button
@@ -112,7 +115,7 @@ export const CannedResponseDrawer: React.FC<CannedResponseDrawerProps> = ({
               disabled={isSaving}
               className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold disabled:opacity-50"
             >
-              {isSaving ? '...' : 'သိမ်းမည်'}
+              {isSaving ? '...' : isMy ? 'သိမ်းမည်' : 'Save'}
             </button>
           </div>
         </form>
@@ -121,7 +124,7 @@ export const CannedResponseDrawer: React.FC<CannedResponseDrawerProps> = ({
       <div className="overflow-y-auto divide-y divide-slate-100 flex-1">
         {filtered.length === 0 ? (
           <div className="p-4 text-center text-xs text-slate-400">
-            ကိုက်ညီသော ဖြတ်လမ်းစာသား မတွေ့ပါ
+            {isMy ? 'ကိုက်ညီသော ဖြတ်လမ်းစာသား မတွေ့ပါ' : 'No matching quick replies'}
           </div>
         ) : (
           filtered.map((item) => (
@@ -148,7 +151,7 @@ export const CannedResponseDrawer: React.FC<CannedResponseDrawerProps> = ({
                       onDeleteCanned(item.id);
                     }}
                     className="p-1 text-slate-400 hover:text-rose-600 rounded"
-                    title="ဖျက်မည်"
+                    title={isMy ? 'ဖျက်မည်' : 'Delete'}
                   >
                     <Trash2 size={13} />
                   </button>
